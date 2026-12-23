@@ -3,10 +3,10 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
-using System.Windows.Shapes;
 using System.Windows.Threading;
 using PDM.Core.Engine;
 using PDM.Core.Models;
@@ -15,58 +15,60 @@ using PDM.Core.Security;
 namespace PDM;
 
 /// <summary>Map of the file: downloaded parts in the accent colour, a thin marker at each connection's position.</summary>
-internal sealed class SegmentBar : Canvas
+internal sealed class SegmentBar : FrameworkElement
 {
+    // What is shown, in half pixels: redrawn only when something visible changed.
+    private readonly record struct Mark(int From, int To, bool Edge);
+    private List<Mark> _shown = [];
+
     public SegmentBar()
     {
         Height = 18;
         ClipToBounds = true;
-        SetResourceReference(BackgroundProperty, Theme.Track);
     }
 
     public void Update(DownloadItem item, DownloadManager manager)
     {
-        Children.Clear();
-        var w = ActualWidth;
-        var h = ActualHeight;
-        if (w <= 0) return;
-        var accent = (Brush)FindResource(Theme.Accent);
-        if (item.Status == DownloadStatus.Completed)
-        {
-            Children.Add(new Rectangle { Width = w, Height = h, Fill = accent });
-            return;
-        }
+        if (ActualWidth <= 0) return;
+        var marks = Marks(item, manager);
+        if (marks.SequenceEqual(_shown)) return;
+        _shown = marks;
+        InvalidateVisual();
+    }
+
+    private List<Mark> Marks(DownloadItem item, DownloadManager manager)
+    {
+        var marks = new List<Mark>();
+        var width = ActualWidth * 2;
         var total = item.TotalBytes;
-        if (total <= 0)
-        {
-            return;
-        }
+        if (item.Status == DownloadStatus.Completed) { marks.Add(new Mark(0, (int)width, false)); return marks; }
+        if (total <= 0) return marks;
+        int At(long bytes) => (int)Math.Clamp(bytes * width / total, 0, width);
         var segs = manager.LiveSegments(item) ?? item.Segments;
-        if (segs.Count == 0 && item.DownloadedBytes > 0)
-        {
-            // Single stream without saved segments: one bar from the start.
-            Children.Add(new Rectangle { Width = Math.Min(w, item.DownloadedBytes * w / total), Height = h, Fill = accent });
-            return;
-        }
-        var edge = (Brush)FindResource(Theme.Fg);
+        // Single stream without saved segments: one bar from the start.
+        if (segs.Count == 0 && item.DownloadedBytes > 0) marks.Add(new Mark(0, At(item.DownloadedBytes), false));
         foreach (var s in segs)
         {
-            var x = s.Start * w / total;
-            var done = Math.Max(0, Math.Min(s.Position, s.End + 1) - s.Start);
-            var dw = done * w / total;
-            if (dw > 0.5)
-            {
-                var r = new Rectangle { Width = dw, Height = h, Fill = accent };
-                SetLeft(r, x);
-                Children.Add(r);
-            }
-            if (!s.IsDone)
-            {
-                var m = new Rectangle { Width = 1.5, Height = h, Fill = edge, Opacity = 0.6 };
-                SetLeft(m, x + dw);
-                Children.Add(m);
-            }
+            var end = Math.Max(s.Start, Math.Min(s.Position, s.End + 1));
+            var (from, to) = (At(s.Start), At(end));
+            // Neighbouring parts that touch are one bar.
+            if (to > from && marks.Count > 0 && !marks[^1].Edge && marks[^1].To == from) marks[^1] = marks[^1] with { To = to };
+            else if (to > from) marks.Add(new Mark(from, to, false));
+            if (!s.IsDone) marks.Add(new Mark(to, to + 3, true));
         }
+        return marks;
+    }
+
+    protected override void OnRender(DrawingContext dc)
+    {
+        dc.DrawRectangle((Brush)FindResource(Theme.Track), null, new Rect(0, 0, ActualWidth, ActualHeight));
+        if (_shown.Count == 0) return;
+        var accent = (Brush)FindResource(Theme.Accent);
+        var edge = (Brush)FindResource(Theme.Fg);
+        foreach (var m in _shown.Where(m => !m.Edge)) dc.DrawRectangle(accent, null, new Rect(m.From / 2.0, 0, (m.To - m.From) / 2.0, ActualHeight));
+        dc.PushOpacity(0.6);
+        foreach (var m in _shown.Where(m => m.Edge)) dc.DrawRectangle(edge, null, new Rect(m.From / 2.0, 0, 1.5, ActualHeight));
+        dc.Pop();
     }
 }
 
@@ -145,6 +147,7 @@ internal sealed class ProgressWindow : PdmWindow
             var show = _details.Visibility != Visibility.Visible;
             _details.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
             toggle.Content = show ? "<< " + Loc.T("HideDetails") : Loc.T("ShowDetails") + " >>";
+            Refresh();
         };
         var buttonRow = new DockPanel { Margin = new Thickness(0, 4, 0, 8) };
         DockPanel.SetDock(toggle, Dock.Left);
@@ -189,6 +192,7 @@ internal sealed class ProgressWindow : PdmWindow
         _timer.Tick += (_, _) => Refresh();
         _timer.Start();
         _segments.SizeChanged += (_, _) => _segments.Update(_item, _app.Manager);
+        StateChanged += (_, _) => Refresh(); // back from minimized: show the current numbers at once
         Closed += (_, _) => _timer.Stop();
         Refresh();
     }
@@ -233,6 +237,8 @@ internal sealed class ProgressWindow : PdmWindow
         var i = _item;
         var pct = i.Progress;
         Title = i.TotalBytes > 0 ? $"{pct:0}% {i.FileName}" : i.FileName;
+        if (i.Status == DownloadStatus.Completed || !_app.Manager.Items.Contains(i)) { Close(); return; }
+        if (WindowState == WindowState.Minimized) return; // only the title (the taskbar shows it)
         _url.Text = FileNames.Redact(i.FinalUrl ?? i.Url);
         _status.Text = i.Status switch
         {
@@ -240,7 +246,11 @@ internal sealed class ProgressWindow : PdmWindow
             DownloadStatus.Downloading when i.ActiveConnections > 0 => $"{Loc.T("StDownloading")} ({Loc.F("ActiveConnections", i.ActiveConnections)})",
             _ => Loc.StatusText(i.Status),
         };
-        _status.SetResourceReference(TextBlock.ForegroundProperty, i.Status == DownloadStatus.Error ? Theme.Bad : Theme.Fg);
+        if (_shownError != (i.Status == DownloadStatus.Error))
+        {
+            _shownError = i.Status == DownloadStatus.Error;
+            _status.SetResourceReference(TextBlock.ForegroundProperty, _shownError == true ? Theme.Bad : Theme.Fg);
+        }
         _size.Text = i.TotalBytes > 0 ? Ui.Size(i.TotalBytes) : Loc.T("SizeUnknown");
         _downloaded.Text = i.TotalBytes > 0
             ? $"{Ui.Size(i.DownloadedBytes)} ({pct.ToString("0.00", CultureInfo.CurrentCulture)} %)"
@@ -254,10 +264,12 @@ internal sealed class ProgressWindow : PdmWindow
         var running = i.IsActive || i.Status == DownloadStatus.Queued;
         _pause.Content = running ? Loc.T("Pause") : (i.Status == DownloadStatus.Error ? Loc.T("Retry") : Loc.T("Resume"));
         _pause.IsEnabled = i.Status != DownloadStatus.Completed;
+        if (_details.Visibility != Visibility.Visible) return;
         _segments.Update(i, _app.Manager);
-        if (_details.Visibility == Visibility.Visible) UpdateRows(running);
-        if (i.Status == DownloadStatus.Completed || !_app.Manager.Items.Contains(i)) Close();
+        UpdateRows(running);
     }
+
+    private bool? _shownError;
 
     private void UpdateRows(bool running)
     {

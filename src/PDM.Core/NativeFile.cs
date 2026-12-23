@@ -10,9 +10,11 @@ internal static class NativeFile
     /// <summary>
     /// Marks the file sparse so writing near the end of a large preallocated file does not make NTFS
     /// zero-fill everything before it (which would stall the first far-away segment for a long time).
+    /// False when the drive cannot do that (exFAT, FAT32). Set back once the file is complete.
     /// </summary>
-    public static bool TrySetSparse(SafeFileHandle handle, bool sparse = true)
+    public static bool TrySetSparse(SafeFileHandle handle, bool sparse)
     {
+        if (!OperatingSystem.IsWindows()) return false;
         try
         {
             var buf = new byte[] { sparse ? (byte)1 : (byte)0 };

@@ -225,10 +225,11 @@ public sealed partial class YtDlpRunner
                 _engineIndex = i;
             }
             Stage = "download";
-            DownloadOutcome outcome;
-            // Saved every few seconds, so even a crash or power cut loses little.
-            using (new Timer(_ => SavePart(state, key, job, engine.Checkpoint(), done: false), null, 5000, 5000))
-                outcome = await engine.RunAsync(ct).ConfigureAwait(false);
+            // Saved now and then, so even a crash or power cut loses little.
+            var run = engine.RunAsync(ct);
+            while (await Task.WhenAny(run, Task.Delay(DownloadManager.CheckpointInterval, CancellationToken.None)).ConfigureAwait(false) != run)
+                SavePart(state, key, job, engine.Checkpoint(), done: false);
+            var outcome = await run.ConfigureAwait(false);
             if (outcome.Cancelled || ct.IsCancellationRequested)
             {
                 SavePart(state, key, job, engine.SnapshotSegments(), done: false);

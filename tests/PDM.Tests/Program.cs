@@ -20,6 +20,7 @@ internal static class Program
 
     private static async Task<int> Main(string[] args)
     {
+        if (args.Length == 4 && args[0] == GentleBench.ChildArgument) return await GentleBench.RunChildAsync(args);
         // The whole suite runs under the app's process protections, so anything they would break shows up here.
         Hardening.Apply();
         _work = Path.Combine(Path.GetTempPath(), "pdm-tests-" + Guid.NewGuid().ToString("N")[..8]);
@@ -29,6 +30,12 @@ internal static class Program
         Log.Init(AppPaths.LogDir);
         _srv = new TestServer();
         var hostExe = args.FirstOrDefault(a => a.EndsWith("PDM.NativeHost.exe", StringComparison.OrdinalIgnoreCase));
+        // "--part=2/4": every fourth test starting with the second, so the suite can run as four processes at once.
+        if (args.FirstOrDefault(a => a.StartsWith("--part=", StringComparison.Ordinal)) is { } part)
+        {
+            var numbers = part["--part=".Length..].Split('/').Select(int.Parse).ToArray();
+            (_part, _parts) = (numbers[0] - 1, numbers[1]);
+        }
 
         var sw = Stopwatch.StartNew();
         // ---- unit ----
@@ -60,6 +67,7 @@ internal static class Program
         Run("Queues: old 'inQueue' lists load into the main queue; queue ids round-trip", TestQueueIds);
         Run("Archives: zip extracts into a new folder; '..' entry refused and nothing left behind", TestZipExtract);
         Run("History: totals per day, survives reload, clear", TestHistory);
+        await RunAsync("List: written in the background, the caller does not wait for the disk, the newest state wins", TestListSaver);
         Run("Export/import: .json round trip, links found in text, only http(s), no duplicates", TestListTransfer);
         Run("Proxy: address parsing (host:port, http, socks5; bad ones refused)", TestProxyParse);
         Run("Grabber: links from HTML (relative, <base>, entities, no javascript:/#)", TestExtractLinks);
@@ -67,6 +75,7 @@ internal static class Program
 
         // ---- engine (local HTTP server) ----
         await RunAsync("1 Parallel download 24 MB, 8 connections, SHA-256", TestParallel);
+        await RunAsync("1b Drives without gaps in files (exFAT): connections stay close together, hash OK", TestClosePieces);
         await RunAsync("2 Server without Range → single connection fallback", TestNoRange);
         await RunAsync("2b Bounded requests (1 MB pieces, YouTube style) → OK, hash OK", TestBoundedRequests);
         await RunAsync("2c Bounded requests + connection drops → retries, hash OK", TestBoundedWithDrops);
@@ -77,6 +86,7 @@ internal static class Program
         await RunAsync("7b 429 + Retry-After → waits and succeeds", Test429);
         await RunAsync("7c 404 → fails with HTTP 404", Test404);
         await RunAsync("7d 403 → fails with HTTP 403", Test403);
+        await RunAsync("7e While it waits to try again the list says so, and stops saying it when data arrives again", TestRetryText);
         await RunAsync("Unknown size (chunked) → OK", TestChunked);
         await RunAsync("Redirect → follows, uses final URL", TestRedirect);
         await RunAsync("Cookies sent only to their own host across redirects", TestCookiesScoped);
@@ -100,6 +110,7 @@ internal static class Program
         await RunAsync("Convert: webm (VP9/Opus) → MP4 (H.264/AAC) and → MP3 with FFmpeg", TestConvert);
         await RunAsync("yt-dlp cookies: YouTube without cookies first; login sites with them; the other choice on failure", TestYtDlpCookieChoice);
         await RunAsync("Tool job: no child processes, limit reads back, closing it ends the tool", TestToolJob);
+        await RunAsync("Gentle mode: lower priority without a memory cap, download not slowed down", TestGentleMode);
         await RunAsync("IPC: named pipe round trip (current-user only)", TestPipe);
         if (hostExe != null && File.Exists(hostExe))
         {
@@ -123,8 +134,13 @@ internal static class Program
 
     // ------------------------------------------------------------------ harness
 
+    private static int _part, _parts = 1, _number;
+
+    private static bool IsOurs() => _number++ % _parts == _part;
+
     private static void Run(string name, Action test)
     {
+        if (!IsOurs()) return;
         try { test(); Pass(name); }
         catch (SkippedException skip) { Skip(name, skip.Message); }
         catch (Exception ex) { Fail(name, ex); }
@@ -132,6 +148,7 @@ internal static class Program
 
     private static async Task RunAsync(string name, Func<Task> test)
     {
+        if (!IsOurs()) return;
         _srv.ResetCounters();
         var sw = Stopwatch.StartNew();
         try
@@ -148,6 +165,8 @@ internal static class Program
     private sealed class SkippedException(string reason) : Exception(reason);
     private static int _skip;
 
+    /// <summary>A measured value shown under the next result.</summary>
+    private static void Note(string text) => Report.Add("      " + text);
     private static void Pass(string name) { _pass++; Report.Add("PASS  " + name); Console.Write('.'); }
     private static void Skip(string name, string reason) { _skip++; Report.Add($"SKIP  {name}\n      {reason}"); Console.Write('s'); }
     private static void Fail(string name, Exception ex) { _fail++; Report.Add($"FAIL  {name}\n      {ex.GetType().Name}: {ex.Message}"); Console.Write('F'); }
@@ -789,12 +808,13 @@ internal static class Program
 
     private static async Task<(DownloadOutcome outcome, string path, HttpDownloader dl)> Download(string url, int connections = 8,
         DownloadJob? job = null, Func<HttpDownloader, Task>? during = null, CancellationToken ct = default, SpeedLimiter? limiter = null, long maxRequestBytes = 0,
-        SpeedLimiter? ownLimiter = null)
+        SpeedLimiter? ownLimiter = null, long closePieces = 0)
     {
         var path = Path.Combine(_work, Guid.NewGuid().ToString("N") + ".bin");
         job ??= new DownloadJob { Url = new Uri(url) };
-        var dl = new HttpDownloader(job, new EngineOptions { Connections = connections, MaxRetries = 8, RetryDelayScale = 0.05, StallTimeout = TimeSpan.FromSeconds(10), MaxRequestBytes = maxRequestBytes },
-            new[] { limiter, ownLimiter }.OfType<SpeedLimiter>().ToArray());
+        var options = new EngineOptions { Connections = connections, MaxRetries = 8, RetryDelayScale = 0.05, StallTimeout = TimeSpan.FromSeconds(10), MaxRequestBytes = maxRequestBytes };
+        if (closePieces > 0) (options.KeepWritesClose, options.ClosePieceBytes) = (true, closePieces);
+        var dl = new HttpDownloader(job, options, new[] { limiter, ownLimiter }.OfType<SpeedLimiter>().ToArray());
         dl.ResolveTempPath = _ => path;
         var run = dl.RunAsync(ct);
         if (during != null) await during(dl);
@@ -827,6 +847,49 @@ internal static class Program
         // On loopback the server can push several MB into socket buffers before a shortened segment's
         // connection is closed; those bytes count as "served" but are discarded. Real links waste far less.
         Assert(_srv.BytesServed < size * 1.15, $"no large re-download ({_srv.BytesServed})");
+        Assert((File.GetAttributes(path) & FileAttributes.SparseFile) == 0, "not left as a sparse file");
+    }
+
+    private static async Task TestClosePieces()
+    {
+        const long size = 24L * 1024 * 1024 + 999, piece = 1024 * 1024;
+        long widest = 0;
+        var workers = 0;
+        var (o, path, _) = await Download($"{_srv.Base}/file/{size}?mode=slow", 4, closePieces: piece, during: async d =>
+        {
+            while (d.TotalBytes < 0 || d.Downloaded < size)
+            {
+                // Distance between the first missing byte and the furthest byte written.
+                var parts = d.SnapshotSegments();
+                var missing = parts.Where(p => p.Position <= p.End).Select(p => p.Position).DefaultIfEmpty(size).Min();
+                var furthest = parts.Where(p => p.Position > p.Start).Select(p => p.Position).DefaultIfEmpty(0).Max();
+                widest = Math.Max(widest, furthest - missing);
+                workers = Math.Max(workers, d.ActiveWorkers);
+                await Task.Delay(5);
+            }
+        });
+        Assert(o.Completed, "completed: " + o);
+        Eq(TestServer.ExpectedSha(size), Sha(path), "sha256");
+        Assert(workers >= 3, $"several connections ({workers})");
+        Assert(widest <= 8 * piece, $"connections stay close together: up to {widest / 1024} KB apart (spread over the file it would be {size / 1024 * 3 / 4} KB)");
+    }
+
+    private static async Task TestRetryText()
+    {
+        const long size = 24L * 1024 * 1024; // about two seconds at this pace: long enough for the list to be refreshed
+        var seen = new List<string>();
+        var (mgr, item) = await ManagerDownload($"{_srv.Base}/file/{size}?mode=r429,slow", during: (m, i) => _ = Task.Run(async () =>
+        {
+            for (var t = 0; t < 400 && i.Status != DownloadStatus.Completed; t++)
+            {
+                var now = i.StatusDetail ?? (i.DownloadedBytes > 0 ? "data" : "");
+                lock (seen) if (now.Length > 0 && (seen.Count == 0 || seen[^1] != now)) seen.Add(now);
+                await Task.Delay(20);
+            }
+        }));
+        Eq(DownloadStatus.Completed, item.Status, "status");
+        lock (seen) Eq("retry,data", string.Join(",", seen), "what the list showed");
+        mgr.Dispose();
     }
 
     private static async Task TestBoundedRequests()
@@ -1097,6 +1160,7 @@ internal static class Program
         Assert(File.Exists(item.FullPath), "final file exists");
         Assert(!File.Exists(item.TempPath), "temp file gone");
         Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256");
+        Assert((File.GetAttributes(item.FullPath) & FileAttributes.SparseFile) == 0, "an ordinary file, not a sparse one (Windows does not mount sparse .iso files)");
         // Attachment Services treats 127.0.0.1 as the local intranet and may not add a mark; write check is done separately.
         var marked = AttachmentScanner.HasZoneIdentifier(item.FullPath);
         var probe = Path.Combine(_work, "motw.txt");
@@ -1199,7 +1263,7 @@ internal static class Program
         mgr.Dispose();
     }
 
-    private static Task TestPendingHandOver()
+    private static async Task TestPendingHandOver()
     {
         var settings = new AppSettings { DownloadFolder = Path.Combine(_work, "pending") };
         settings.Normalize();
@@ -1209,7 +1273,9 @@ internal static class Program
         lock (mgr) pending = mgr.AddPending(new AddRequest { Url = url, Cookies = [] });
         Eq(DownloadStatus.Paused, pending.Status, "waits for the user");
         Eq(null, pending.QueueId, "in no queue (Start queue does not start it)");
-        // Already on disk: a new manager (PDM restarted or crashed) still has it.
+        // What the browser waits for before it drops its own copy. Then it is on disk: a new manager (PDM restarted or
+        // crashed) still has it.
+        Assert(await mgr.WhenSaved.WaitAsync(TimeSpan.FromSeconds(10)), "written");
         var again = new DownloadManager(settings, new TestContext());
         again.Load();
         Assert(again.Items.Any(i => i.Id == pending.Id), "saved before the answer");
@@ -1220,7 +1286,19 @@ internal static class Program
             Eq(pending, mgr.FindDuplicate(url), "others do see it");
         }
         mgr.Dispose();
-        return Task.CompletedTask;
+    }
+
+    private static async Task TestListSaver()
+    {
+        var saver = new ListSaver();
+        List<DownloadItem> List(int n) => [new DownloadItem { Url = "https://example.com/" + n }];
+        var sw = Stopwatch.StartNew();
+        Task<bool> last = Task.FromResult(false);
+        for (var i = 1; i <= 200; i++) last = saver.Save(Store.SerializeDownloads(List(i)));
+        Assert(sw.ElapsedMilliseconds < 1000, $"200 saves asked for in {sw.ElapsedMilliseconds} ms");
+        Assert(await last.WaitAsync(TimeSpan.FromSeconds(20)), "written");
+        Eq("https://example.com/200", Store.LoadDownloads().Single().Url, "the newest state is on the disk");
+        Assert(await saver.WhenSaved, "nothing left to write");
     }
 
     private static async Task TestHeaderTimeout()
@@ -1477,6 +1555,24 @@ internal static class Program
         var withLogin = await YtDlpRunner.GetInfoAsync(tools, "https://www.instagram.com/p/abc/", false, CancellationToken.None, cookies);
         Eq("T", withLogin.Title, "instagram info");
         Eq("C J", string.Join(",", File.ReadAllLines(log)), "instagram info with cookies");
+    }
+
+    private static async Task TestGentleMode()
+    {
+        if (!OperatingSystem.IsWindows()) { throw new SkippedException("process priorities: Windows only"); }
+        var dir = Path.Combine(_work, "gentle");
+        Directory.CreateDirectory(dir);
+        var url = _srv.Base + "/file/800000000?mode=plain";
+        var normal = await GentleBench.MeasureAsync("normal", url, dir);
+        var gentle = await GentleBench.MeasureAsync("gentle", url, dir);
+        // Only for the log: Windows' own background mode, which 1.2.23 used.
+        var background = await GentleBench.MeasureAsync("background", url, dir);
+        Note($"normal priority:          {normal}");
+        Note($"gentle mode (used):       {gentle}");
+        Note($"background mode (1.2.23): {background}");
+        // The child keeps touching 120 MB; whoever caps the memory cannot keep it in RAM.
+        Assert(gentle.WorkingSetMB >= 100, $"memory is not capped: only {gentle.WorkingSetMB} MB of the window stayed in RAM");
+        Assert(gentle.PageFaults < 10 * Math.Max(normal.PageFaults, 20_000), $"no constant paging: {gentle.PageFaults} page faults against {normal.PageFaults}");
     }
 
     private static async Task TestPipe()

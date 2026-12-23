@@ -65,7 +65,10 @@ public sealed class EngineOptions
     public int MaxRetries { get; set; } = 12;
     public TimeSpan StallTimeout { get; set; } = TimeSpan.FromSeconds(30);
     public long MinSplitBytes { get; set; } = 512 * 1024;
-    public int BufferSize { get; set; } = 128 * 1024;
+    /// <summary>Most data one connection gathers before it writes. Data never waits longer than 250 ms, so only fast
+    /// connections fill it: they then make a few large writes instead of hundreds of small ones (each one is looked at
+    /// by the antivirus). A slow connection only ever touches the start of its buffer.</summary>
+    public int BufferSize { get; set; } = 1024 * 1024;
     /// <summary>Test hook: delay multiplier for retries (1 = normal).</summary>
     public double RetryDelayScale { get; set; } = 1.0;
     /// <summary>
@@ -73,6 +76,14 @@ public sealed class EngineOptions
     /// big ranges, so each connection then walks its segment in pieces of this size, back to back.
     /// </summary>
     public long MaxRequestBytes { get; set; }
+    /// <summary>
+    /// Keeps the connections close together in the file instead of spreading them over it. Null = automatic: only on
+    /// drives that cannot leave gaps in a file (exFAT/FAT32 USB drives). There a write near the end makes Windows fill
+    /// everything before it with zeros first, which stops the download for minutes on a large file.
+    /// </summary>
+    public bool? KeepWritesClose { get; set; }
+    /// <summary>Piece size with <see cref="KeepWritesClose"/>.</summary>
+    public long ClosePieceBytes { get; set; } = 16 * 1024 * 1024;
 }
 
 /// <summary>
@@ -116,6 +127,9 @@ public sealed class HttpDownloader
     private Uri _requestUrl = null!;
     private volatile int _targetConnections;
     private int _activeWorkers;
+    private int _waitingToRetry;
+    private bool _closePieces;
+    private long _flushedBytes = -1;
     private DownloadOutcome? _fatal;
 
     /// <summary>Called once for a fresh download with the probe result; returns the temp file path to write.</summary>
@@ -124,8 +138,11 @@ public sealed class HttpDownloader
     /// <summary>Called when the probe result is known (fresh or resumed).</summary>
     public Action<ProbeInfo>? Probed { get; set; }
 
-    /// <summary>Short human-readable status, e.g. retry messages. Raised from worker threads.</summary>
+    /// <summary>One-time notices ("changed": the server's file is another one now). Raised from worker threads.</summary>
     public Action<string>? Status { get; set; }
+
+    /// <summary>Nothing is arriving: every connection waits before it tries again.</summary>
+    public bool IsRetrying => Volatile.Read(ref _waitingToRetry) is > 0 and var waiting && waiting >= ActiveWorkers;
 
     public HttpDownloader(DownloadJob job, EngineOptions options, params SpeedLimiter[] limiters)
     {
@@ -164,13 +181,35 @@ public sealed class HttpDownloader
             return _segs.Where(s => s.End != UnknownEnd).Select(s => new SegmentState { Start = s.Start, End = s.End, Position = Math.Min(s.Pos, s.End + 1) }).ToList();
     }
 
-    /// <summary>Snapshot taken before flushing, so saved progress never claims more than is on disk.</summary>
+    /// <summary>
+    /// Forces what was written to the disk and returns how far each segment is. The snapshot is taken before flushing, so
+    /// saved progress never claims more than is on disk. Slow on a busy disk: never call it on the UI thread.
+    /// </summary>
     public List<SegmentState> Checkpoint()
     {
         var snap = SnapshotSegments();
         var f = _file;
-        try { if (f != null) NativeFile.Flush(f); } catch { }
+        var bytes = snap.Sum(s => s.Position - s.Start);
+        if (f == null || bytes == _flushedBytes) return snap; // nothing new since the last time
+        GentleMode.RunInBackground(() => { try { NativeFile.Flush(f); } catch { } });
+        _flushedBytes = bytes;
         return snap;
+    }
+
+    /// <summary>Waits before the next attempt; <see cref="IsRetrying"/> tells the UI.</summary>
+    private async Task WaitToRetryAsync(TimeSpan delay, CancellationToken ct)
+    {
+        Interlocked.Increment(ref _waitingToRetry);
+        try { await Task.Delay(delay, ct).ConfigureAwait(false); }
+        finally { Interlocked.Decrement(ref _waitingToRetry); }
+    }
+
+    /// <summary>Settings of the open partial file: gaps allowed (fast far-away writes), low disk priority.</summary>
+    private void PrepareFile(SafeFileHandle file)
+    {
+        var gaps = NativeFile.TrySetSparse(file, true);
+        _closePieces = _options.KeepWritesClose ?? (OperatingSystem.IsWindows() && !gaps);
+        GentleMode.ApplyTo(file);
     }
 
     public static HttpClient CreateClient(CookieContainer? cookies)
@@ -382,6 +421,9 @@ public sealed class HttpDownloader
             if (length > _total) RandomAccess.SetLength(_file, _total);
             else return DownloadOutcome.Fail(DownloadErrorKind.Unknown, 0, $"size mismatch {length}/{_total}");
         }
+        // The file has no gaps left: make it an ordinary file again. Windows refuses to mount an .iso or .vhd that is
+        // still marked "sparse".
+        NativeFile.TrySetSparse(_file, false);
         return DownloadOutcome.Done;
     }
 
@@ -433,7 +475,7 @@ public sealed class HttpDownloader
         }
 
         _file = File.OpenHandle(_job.TempPath!, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, FileOptions.Asynchronous);
-        NativeFile.TrySetSparse(_file);
+        PrepareFile(_file);
         if (RandomAccess.GetLength(_file) != _job.TotalBytes) RandomAccess.SetLength(_file, _job.TotalBytes);
 
         lock (_lock)
@@ -522,16 +564,14 @@ public sealed class HttpDownloader
                 {
                     var wait = RetryAfter(resp) ?? Backoff(attempt + 1);
                     resp.Dispose();
-                    Status?.Invoke("retry");
-                    await Task.Delay(wait, ct).ConfigureAwait(false);
+                    await WaitToRetryAsync(wait, ct).ConfigureAwait(false);
                     continue;
                 }
                 break;
             }
             catch (HttpRequestException ex) when (ex.StatusCode == null && attempt < Math.Min(_options.MaxRetries, 5) && !ct.IsCancellationRequested)
             {
-                Status?.Invoke("retry");
-                await Task.Delay(Backoff(attempt + 1), ct).ConfigureAwait(false);
+                await WaitToRetryAsync(Backoff(attempt + 1), ct).ConfigureAwait(false);
             }
             finally
             {
@@ -567,11 +607,12 @@ public sealed class HttpDownloader
                 _segs.Clear();
                 if (_total > 0)
                 {
-                    NativeFile.TrySetSparse(_file);
+                    PrepareFile(_file);
                     RandomAccess.SetLength(_file, _total);
                     first = new Seg { Start = 0, End = _total - 1, Pos = 0 };
                     _segs.Add(first);
-                    if (_rangesOk) PreSplit(first);
+                    if (_rangesOk && _closePieces) CutPiece(first);
+                    else if (_rangesOk) PreSplit(first);
                 }
                 else if (_total == 0)
                 {
@@ -614,11 +655,26 @@ public sealed class HttpDownloader
         }
     }
 
+    /// <summary>Leaves only the next piece of a segment to it; the rest becomes an idle segment behind it (drives without
+    /// gaps, see <see cref="EngineOptions.KeepWritesClose"/>). Caller holds _lock.</summary>
+    private void CutPiece(Seg seg)
+    {
+        var next = seg.Pos + _options.ClosePieceBytes;
+        next -= next % 4096;
+        if (next <= seg.Pos || next + _options.MinSplitBytes > seg.End) return;
+        _segs.Insert(_segs.IndexOf(seg) + 1, new Seg { Start = next, End = seg.End, Pos = next });
+        seg.End = next - 1;
+    }
+
     /// <summary>Picks an idle unfinished segment, or splits the largest active one. Caller holds _lock.</summary>
     private bool TryTakeSegment(out Seg? seg)
     {
         seg = _segs.Where(s => !s.Active && !s.Done).OrderBy(s => s.Start).FirstOrDefault();
-        if (seg != null) return true;
+        if (seg != null)
+        {
+            if (_closePieces) CutPiece(seg);
+            return true;
+        }
         if (!_rangesOk || _total <= 0) return false;
 
         Seg? best = null;
@@ -723,8 +779,7 @@ public sealed class HttpDownloader
                             : DownloadOutcome.Fail(DownloadErrorKind.Network, 0, ex.Message));
                         return;
                     }
-                    Status?.Invoke("retry");
-                    await Task.Delay(rx?.RetryAfter ?? Backoff(failures), ct).ConfigureAwait(false);
+                    await WaitToRetryAsync(rx?.RetryAfter ?? Backoff(failures), ct).ConfigureAwait(false);
                 }
                 finally
                 {

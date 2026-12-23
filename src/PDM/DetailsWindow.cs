@@ -5,7 +5,6 @@ using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
-using System.Windows.Shapes;
 using System.Windows.Threading;
 using PDM.Core.Engine;
 using PDM.Core.Models;
@@ -109,6 +108,7 @@ internal sealed class DetailsWindow : PdmWindow
         _timer.Tick += (_, _) => Refresh();
         _timer.Start();
         _segments.SizeChanged += (_, _) => _segments.Update(_item, _app.Manager);
+        StateChanged += (_, _) => Refresh();
         Refresh();
         Closed += (_, _) => { _timer.Stop(); _hashCts?.Cancel(); };
     }
@@ -116,6 +116,7 @@ internal sealed class DetailsWindow : PdmWindow
     private void Refresh()
     {
         var i = _item;
+        if (WindowState == WindowState.Minimized) return;
         _status.Text = i.Status == DownloadStatus.Error ? Loc.ErrorText(i.Error) : Loc.StatusText(i.Status) + (i.ActiveConnections > 0 ? $" ({i.ActiveConnections})" : "");
         _downloaded.Text = i.TotalBytes > 0 ? $"{Ui.Size(i.DownloadedBytes)} / {Ui.Size(i.TotalBytes)}  ({i.Progress:0.0} %)" : Ui.Size(i.DownloadedBytes);
         _speed.Text = Ui.Speed(i.Speed);
@@ -148,7 +149,7 @@ internal sealed class DetailsWindow : PdmWindow
             var hash = await System.Threading.Tasks.Task.Run(() => DownloadManager.ComputeSha256Async(path, cts.Token, progress));
             _hash.Text = hash;
             _item.Sha256 = hash;
-            _app.Manager.SaveNow();
+            _ = _app.Manager.Save();
             if (_expected.Text.Trim().Length > 0) Verify();
         }
         catch (OperationCanceledException) { }
