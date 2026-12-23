@@ -558,6 +558,7 @@ public sealed class DownloadManager : IDisposable
                 Engine = MakeOptions(item),
                 Limiters = [GlobalLimiter, run.Limiter],
                 RateLimitBytes = EffectiveLimit(item),
+                UserAgent = item.UserAgent,
                 BrowserCookies = Cookies.Deserialize(Dpapi.Unprotect(item.ProtectedCookies)),
             };
             run.Video.FileNameChanged = n => Post(() => { item.FileName = n; });
@@ -816,7 +817,7 @@ public sealed class DownloadManager : IDisposable
                 item.SupportsResume = false;
             }
             item.Status = DownloadStatus.Error;
-            item.Error = ErrorCode(outcome);
+            item.Error = outcome.ErrorCode;
             Log.Warn($"Failed {FileNames.Redact(item.Url)}: {FileNames.RedactUrlsIn(item.Error)}"); // tool errors may quote full addresses
             if (Settings.AutoRetry && IsTransientError(item.Error) && item.AutoRetries < 10)
             {
@@ -838,18 +839,6 @@ public sealed class DownloadManager : IDisposable
             && !Items.Any(i => i.QueueId == queueId && (i.IsActive || i.Status == DownloadStatus.Queued || i.RetryAt != null)))
             QueueFinished?.Invoke(queueId);
     }
-
-    /// <summary>Machine-readable error code; the UI translates it.</summary>
-    private static string ErrorCode(DownloadOutcome o) => o.Error switch
-    {
-        DownloadErrorKind.HttpStatus => $"http:{o.HttpStatus}",
-        DownloadErrorKind.DiskFull => "diskfull",
-        DownloadErrorKind.ContentChanged => "changed",
-        DownloadErrorKind.RangeUnsupported => "norange",
-        DownloadErrorKind.Network => "network",
-        DownloadErrorKind.FileSystem => "fs",
-        _ => "unknown:" + (o.Detail ?? ""),
-    };
 
     // ---------------- progress ----------------
 

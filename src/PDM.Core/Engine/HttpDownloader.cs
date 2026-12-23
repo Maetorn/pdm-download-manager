@@ -18,6 +18,8 @@ public enum DownloadErrorKind
     RangeUnsupported,
     FileSystem,
     Cancelled,
+    /// <summary>Read from yt-dlp's message; <see cref="DownloadOutcome.Detail"/> is the whole error code.</summary>
+    Video,
     Unknown,
 }
 
@@ -26,6 +28,19 @@ public sealed record DownloadOutcome(bool Completed, bool Cancelled, DownloadErr
     public static readonly DownloadOutcome Done = new(true, false);
     public static readonly DownloadOutcome Stopped = new(false, true, DownloadErrorKind.Cancelled);
     public static DownloadOutcome Fail(DownloadErrorKind kind, int status = 0, string? detail = null) => new(false, false, kind, status, detail);
+
+    /// <summary>Machine-readable error code, stored with the download; the UI translates it.</summary>
+    public string ErrorCode => Error switch
+    {
+        DownloadErrorKind.HttpStatus => $"http:{HttpStatus}",
+        DownloadErrorKind.DiskFull => "diskfull",
+        DownloadErrorKind.ContentChanged => "changed",
+        DownloadErrorKind.RangeUnsupported => "norange",
+        DownloadErrorKind.Network => "network",
+        DownloadErrorKind.FileSystem => "fs",
+        DownloadErrorKind.Video => Detail ?? "unknown:",
+        _ => "unknown:" + (Detail ?? ""),
+    };
 }
 
 /// <summary>What the first response told us about the file.</summary>

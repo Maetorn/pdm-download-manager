@@ -149,6 +149,7 @@
       type: 'videoButton',
       src: /^https?:/i.test(src || '') ? src : null,
       permalink: current ? permalinkFor(current) : null,
+      several: [...videos].filter((v) => (v.currentSrc || v.src).startsWith('blob:')).length > 1,
     }).catch(() => {});
     button.classList.add('sent');
     setTimeout(() => button.classList.remove('sent'), 1200);

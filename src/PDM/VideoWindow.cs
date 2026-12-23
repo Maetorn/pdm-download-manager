@@ -40,21 +40,29 @@ internal sealed class VideoWindow : PdmWindow
     private bool _settingFolder;
     /// <summary>Top page when the video sits in an embedded player frame (sent as Referer).</summary>
     private readonly string? _referrer;
+    /// <summary>What to download when yt-dlp cannot read the page (see <see cref="FoundMedia.StreamFor"/>).</summary>
+    private readonly string? _stream;
+    private readonly string _streamPage;
+    private bool _ownTitle, _settingTitle;
 
-    public VideoWindow(PdmApp app, string pageUrl, string? title, List<MediaLink> media, string? userAgent, List<CookieData>? cookies, string? referrer = null)
+    public VideoWindow(PdmApp app, VideoMessage video)
     {
         _app = app;
-        _userAgent = userAgent;
-        _cookies = cookies;
-        _referrer = FileNames.IsHttpUrl(referrer, out _) ? referrer : null;
+        _userAgent = video.UserAgent;
+        _cookies = video.Cookies;
+        _referrer = FileNames.IsHttpUrl(video.Referrer, out _) ? video.Referrer : null;
+        _stream = FoundMedia.StreamFor(video);
+        _streamPage = video.PageUrl;
+        var media = video.Media;
         Title = Loc.T("VideoTitle");
         Width = 640;
         SizeToContent = SizeToContent.Height;
         ResizeMode = ResizeMode.CanMinimize;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
 
-        _page.Text = pageUrl;
-        _title.Text = CleanTitle(title);
+        _page.Text = video.PageUrl;
+        _title.Text = CleanTitle(video.Title);
+        _title.TextChanged += (_, _) => { if (!_settingTitle) _ownTitle = true; };
         _audio = Ui.Check(Loc.T("AudioOnly"), false);
         ShowAutoFolder();
         _folder.TextChanged += (_, _) => { if (!_settingFolder) _autoFolder = false; };
@@ -198,10 +206,15 @@ internal sealed class VideoWindow : PdmWindow
         try
         {
             var cookies = _app.Settings.AcceptBrowserCookies ? _cookies : null;
-            var info = await Task.Run(() => YtDlpRunner.GetInfoAsync(_app.Manager.Tools, url, playlist: true, cts.Token, cookies), cts.Token);
+            var info = await Task.Run(() => YtDlpRunner.GetInfoAsync(_app.Manager.Tools, url, playlist: true, cts.Token, cookies, _referrer), cts.Token);
             if (cts.IsCancellationRequested) return;
             _videoInfo = info;
-            if (string.IsNullOrWhiteSpace(_title.Text)) _title.Text = info.Title;
+            if (string.IsNullOrWhiteSpace(_title.Text))
+            {
+                _settingTitle = true;
+                _title.Text = info.Title;
+                _settingTitle = _ownTitle = false;
+            }
             FillQualities(info);
             _playlist.Visibility = info.IsPlaylist ? Visibility.Visible : Visibility.Collapsed;
             _info.Text = info.IsPlaylist ? Loc.F("Playlist", info.PlaylistCount) :
@@ -210,9 +223,15 @@ internal sealed class VideoWindow : PdmWindow
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            if (cts == _cts) _info.Text = Loc.ErrorText(ex.Message.Contains("ytdlp-missing") ? "ytdlp-missing" : ex.Message.Contains("DRM", StringComparison.OrdinalIgnoreCase) ? "drm" : "unknown:" + ex.Message);
+            if (cts != _cts) return;
+            var outcome = (ex as VideoException)?.Outcome;
+            _info.Text = Loc.ErrorText(outcome?.ErrorCode ?? (ex is TimeoutException ? "network" : "unknown:" + ex.Message));
+            if (outcome != null && StreamForPage() != null && VideoErrors.WorthAnotherTry(outcome)) _info.Text += "\n" + Loc.T("StreamInstead");
         }
     }
+
+    /// <summary>The stream belongs to the page it was found on, not to another address typed in here.</summary>
+    private string? StreamForPage() => _page.Text.Trim() == _streamPage ? _stream : null;
 
     public static async Task InstallToolsAsync(ToolManager tools, Action<double> report, CancellationToken ct)
     {
@@ -259,8 +278,8 @@ internal sealed class VideoWindow : PdmWindow
         var chosen = _media.Items.OfType<CheckBox>().Where(c => c.IsChecked == true).Select(c => (MediaLink)c.Tag).ToList();
         if (chosen.Count == 0) return;
         var page = FileNames.IsHttpUrl(_page.Text.Trim(), out _) ? _page.Text.Trim() : null;
-        var referrer = _referrer ?? page;
-        if (chosen.Any(IsStreamManifest) && !_app.Manager.Tools.HasYtDlp)
+        var referrer = page ?? _referrer; // the player's own page asked for these files
+        if (chosen.Any(m => FoundMedia.IsPlaylist(m.Url, m.Mime)) && !_app.Manager.Tools.HasYtDlp)
         {
             Ui.Info(this, Loc.T("ToolsMissing"));
             return;
@@ -268,7 +287,7 @@ internal sealed class VideoWindow : PdmWindow
         DownloadItem? last = null;
         foreach (var m in chosen)
         {
-            if (IsStreamManifest(m))
+            if (FoundMedia.IsPlaylist(m.Url, m.Mime))
             {
                 // HLS/DASH: the file is a playlist of small pieces; yt-dlp + FFmpeg join them into one video.
                 var container = _container.SelectedItem as string ?? "mp4";
@@ -279,11 +298,11 @@ internal sealed class VideoWindow : PdmWindow
                     Url = m.Url,
                     PageUrl = page,
                     Referrer = referrer,
-                    FileName = title + "." + container,
+                    FileName = FileNames.FromTitle(title, "video") + "." + container,
                     Folder = folder,
-                    Connections = 1,
+                    UserAgent = _userAgent,
                     Cookies = _cookies,
-                    Video = new VideoOptions { Format = YtDlpRunner.FormatFor(null, container), Container = container, Label = "HLS/DASH" },
+                    Video = new VideoOptions { Format = YtDlpRunner.FormatFor(null, container), Container = container, Label = "HLS/DASH", Title = title, OwnTitle = _ownTitle },
                 });
                 continue;
             }
@@ -291,7 +310,8 @@ internal sealed class VideoWindow : PdmWindow
             if (chosen.Count == 1 && !string.IsNullOrWhiteSpace(_title.Text))
             {
                 var ext = Path.GetExtension(FileNames.FromUrl(m.Url) ?? "");
-                name = _title.Text.Trim() + (string.IsNullOrEmpty(Path.GetExtension(_title.Text.Trim())) ? ext : "");
+                var typed = FileNames.FromTitle(_title.Text, "video");
+                name = typed + (typed.EndsWith(ext, StringComparison.OrdinalIgnoreCase) ? "" : ext);
             }
             last = _app.Manager.Add(new AddRequest
             {
@@ -308,13 +328,6 @@ internal sealed class VideoWindow : PdmWindow
         }
         if (chosen.Count == 1 && last != null) _app.ShowProgress(last);
         Close();
-    }
-
-    private static bool IsStreamManifest(MediaLink m)
-    {
-        var ext = Path.GetExtension(FileNames.FromUrl(m.Url) ?? "").ToLowerInvariant();
-        var mime = (m.Mime ?? "").ToLowerInvariant();
-        return ext is ".m3u8" or ".mpd" || mime.Contains("mpegurl") || mime.Contains("dash+xml");
     }
 
     private void DownloadWithYtDlp()
@@ -337,6 +350,9 @@ internal sealed class VideoWindow : PdmWindow
             Label = audio ? Loc.T("AudioOnly") : height > 0 ? height + "p" : Loc.T("Best"),
         };
         var title = string.IsNullOrWhiteSpace(_title.Text) ? (_videoInfo?.Title ?? "video") : _title.Text.Trim();
+        options.Title = title;
+        options.OwnTitle = _ownTitle && !string.IsNullOrWhiteSpace(_title.Text);
+        if (!options.Playlist) options.StreamUrl = StreamForPage();
         var ext = audio ? ".m4a" : "." + (string.IsNullOrEmpty(options.Container) ? "mp4" : options.Container);
         try
         {
@@ -346,9 +362,10 @@ internal sealed class VideoWindow : PdmWindow
                 Url = url,
                 PageUrl = url,
                 Referrer = _referrer ?? url,
-                FileName = title + ext,
+                FileName = FileNames.FromTitle(title, "video") + ext,
                 Folder = folder,
                 Video = options,
+                UserAgent = _userAgent,
                 Cookies = _cookies,
                 StartNow = true,
             });

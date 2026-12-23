@@ -155,7 +155,7 @@ internal sealed class PdmApp : Application
             case VideoMessage v:
                 return OnUiAsync(() =>
                 {
-                    new VideoWindow(this, v.PageUrl, v.Title, v.Media, v.UserAgent, v.Cookies, v.Referrer).ShowAndActivate();
+                    new VideoWindow(this, v).ShowAndActivate();
                     return true;
                 }, BridgeProtocol.Ok(1));
             case UpdateExtensionMessage { Firefox: true }:

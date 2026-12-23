@@ -845,7 +845,7 @@ internal sealed partial class MainWindow : PdmWindow
             if (FileNames.IsHttpUrl(t, out _)) url = t;
         }
         catch { }
-        new VideoWindow(_app, url ?? "", null, new List<MediaLink>(), null, null) { Owner = this }.Show();
+        new VideoWindow(_app, new VideoMessage(url ?? "", null, [], null, null)) { Owner = this }.Show();
     }
 
     // ---------------- window ----------------

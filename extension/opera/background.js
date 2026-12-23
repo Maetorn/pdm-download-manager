@@ -384,18 +384,26 @@ function sameSite(a, b) {
 
 // frameUrl: URL of an embedded player frame (from the browser's sender info, never from the page).
 // permalink: the post a feed video belongs to (found by the content script; accepted only on the same site).
-async function sendVideo(tab, src, frameUrl, permalink) {
+// several: more than one player on the page, so the streams it has loaded may belong to another video.
+async function sendVideo(tab, src, frameUrl, permalink, several) {
   const settings = await getSettings();
   const media = (await getMedia(tab.id)).slice();
-  if (isHttp(src) && !media.some((m) => m.url === src)) media.unshift({ url: src, size: -1, label: baseName(new URL(src).pathname) || undefined });
+  if (isHttp(src)) {
+    // The file of the video whose button was pressed: PDM takes it when yt-dlp cannot read the page.
+    const known = media.findIndex((m) => m.url === src);
+    if (known >= 0) media[known] = { ...media[known], clicked: true };
+    else media.unshift({ url: src, size: -1, label: baseName(new URL(src).pathname) || undefined, clicked: true });
+  }
   const embedded = isHttp(frameUrl) && frameUrl !== tab.url;
   // yt-dlp gets the player's own page (it knows most embed URLs); the top page is sent as Referer.
   const msg = { type: 'video', pageUrl: embedded ? frameUrl : tab.url, title: tab.title, media, userAgent: navigator.userAgent };
   if (embedded && isHttp(tab.url)) msg.referrer = tab.url;
+  if (several) msg.feed = true;
   if (isHttp(permalink) && permalink !== msg.pageUrl && sameSite(permalink, msg.pageUrl)) {
     if (!msg.referrer && isHttp(tab.url)) msg.referrer = tab.url;
     msg.pageUrl = permalink;
     delete msg.title; // the tab title is the feed's; yt-dlp supplies the video's own title
+    msg.feed = true;
   }
   if (!tab.incognito) {
     const cookies = await cookiesFor([msg.pageUrl, ...media.map((m) => m.url).slice(0, 5)], settings, tab.cookieStoreId);
@@ -477,7 +485,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     switch (msg.type) {
       case 'videoButton': {
         if (!sender.tab) return { ok: false };
-        return await sendVideo(sender.tab, msg.src, sender.frameId ? sender.url : null, typeof msg.permalink === 'string' ? msg.permalink : null);
+        return await sendVideo(sender.tab, msg.src, sender.frameId ? sender.url : null, typeof msg.permalink === 'string' ? msg.permalink : null, msg.several === true);
       }
       case 'ping':
         return await sendNative({ type: 'ping' }, 5000);

@@ -47,6 +47,12 @@ public sealed class VideoOptions
     /// <summary>Empty = the app language and English.</summary>
     public string SubtitleLangs { get; set; } = "";
     public string? Label { get; set; }
+    /// <summary>The stream the browser loaded for this video: used when yt-dlp cannot read the page itself.</summary>
+    public string? StreamUrl { get; set; }
+    /// <summary>The name shown in the video window, without extension: names a stream found by the browser (which has no
+    /// title of its own) and, when the user typed it (<see cref="OwnTitle"/>), any video. Else yt-dlp's title is used.</summary>
+    public string? Title { get; set; }
+    public bool OwnTitle { get; set; }
 }
 
 /// <summary>
