@@ -1,6 +1,6 @@
 # PDM with a real browser: Edge, which is part of the Windows runner, with PDM's extension in it and a local server that
-# plays the internet. First the extension with PDM's helper program, pipe and engine; then the finished PDM.exe, its
-# windows operated from outside like a user does.
+# plays the internet. First the extension with PDM's helper program, pipe and engine; then the finished program from setup
+# to uninstall, its windows operated from outside like a user does.
 name: browser
 
 on:
@@ -40,10 +40,10 @@ jobs:
           dotnet run --no-build --project tests\PDM.Tests\PDM.Tests.csproj -c Release -- "--browser=$edge" build\host\PDM.NativeHost.exe
           exit $LASTEXITCODE
 
-      - name: The finished PDM.exe and Edge
+      - name: The finished PDM with Edge, from setup to uninstall
         if: success() || failure()
         shell: powershell
         run: |
           $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
-          dotnet run --no-build --project tests\PDM.Tests\PDM.Tests.csproj -c Release -- "--browser=$edge" --app=dist\PDM.exe
+          dotnet run --no-build --project tests\PDM.Tests\PDM.Tests.csproj -c Release -- "--browser=$edge" --app=dist\PDM-Setup.exe
           exit $LASTEXITCODE

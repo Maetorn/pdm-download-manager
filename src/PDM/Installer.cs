@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -19,6 +20,10 @@ internal static class Installer
     public static string InstalledExe => Path.Combine(AppPaths.InstallDir, "PDM.exe");
     private static string StartMenuLink => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "PDM.lnk");
     private static string DesktopLink => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "PDM.lnk");
+
+    /// <summary>Set up before: what is set now was the user's choice.</summary>
+    public static bool IsInstalled => File.Exists(InstalledExe);
+    public static bool HasDesktopLink => File.Exists(DesktopLink);
 
     public static void SetRunAtStartup(bool on, string? exePath)
     {
@@ -88,6 +93,7 @@ internal static class Installer
                 NativeHostRegistration.Register([ExtensionInfo.Origin, .. settings.ExtraAllowedOrigins], InstalledExe);
             }
             PdmApp.ExtractExtension();
+            PdmApp.ExtractFirefoxExtension();
         }
         Log.Info("Installed to " + AppPaths.InstallDir);
     }
@@ -115,18 +121,19 @@ internal static class Installer
         try { Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, throwOnMissingSubKey: false); } catch { }
         TryDelete(StartMenuLink);
         TryDelete(DesktopLink);
-        TryDeleteDir(PdmApp.ExtensionDir);
-        TryDeleteDir(AppPaths.HostDir);
-        if (deleteData) TryDeleteDir(AppPaths.DataRoot);
+        List<string> folders = deleteData ? [AppPaths.DataRoot] : [PdmApp.ExtensionDir, PdmApp.FirefoxDir, AppPaths.HostDir];
+        foreach (var d in folders) TryDeleteDir(d);
 
-        // This exe may be the installed one (in use), so the folder is removed a few seconds after we exit.
-        var leftovers = new System.Collections.Generic.List<string>();
-        if (Directory.Exists(AppPaths.InstallDir)) leftovers.Add(AppPaths.InstallDir);
-        if (deleteData && Directory.Exists(AppPaths.DataRoot)) leftovers.Add(AppPaths.DataRoot);
-        if (leftovers.Count > 0)
+        MessageBox.Show(Loc.T("UninstallDone"), Loc.T("SetupTitle"), MessageBoxButton.OK, MessageBoxImage.Information);
+
+        // This exe is usually the installed one, and a browser may still have been running the helper: what was in use is
+        // deleted a few seconds after we exit.
+        folders.Add(AppPaths.InstallDir);
+        folders.RemoveAll(d => !Directory.Exists(d));
+        if (folders.Count > 0)
         {
             var cmd = "ping 127.0.0.1 -n 4 > nul";
-            foreach (var d in leftovers) cmd += " & rmdir /s /q \"" + d + "\"";
+            foreach (var d in folders) cmd += " & rmdir /s /q \"" + d + "\"";
             try
             {
                 Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/c " + cmd)
@@ -138,7 +145,6 @@ internal static class Installer
             }
             catch (Exception ex) { Log.Error("Delayed delete failed", ex); }
         }
-        MessageBox.Show(Loc.T("UninstallDone"), Loc.T("SetupTitle"), MessageBoxButton.OK, MessageBoxImage.Information);
         return 0;
     }
 

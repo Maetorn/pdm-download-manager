@@ -85,28 +85,32 @@ public static class NativeHostRegistration
     }
 
     /// <summary>Writes the host exe from the given stream if it is missing or different.</summary>
+    /// <remarks>A browser may be running the old one right now: Windows lets such a file be renamed, but neither overwritten
+    /// nor deleted. It is deleted the next time.</remarks>
     public static void EnsureHostExe(Stream source)
     {
         Directory.CreateDirectory(AppPaths.HostDir);
         using var ms = new MemoryStream();
         source.CopyTo(ms);
         var bytes = ms.ToArray();
-        if (File.Exists(HostExePath))
+        string old = HostExePath + ".old", fresh = HostExePath + ".new";
+        TryDelete(old);
+        try { if (File.Exists(HostExePath) && File.ReadAllBytes(HostExePath).AsSpan().SequenceEqual(bytes)) return; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        File.WriteAllBytes(fresh, bytes);
+        try
         {
-            try
-            {
-                var existing = File.ReadAllBytes(HostExePath);
-                if (existing.AsSpan().SequenceEqual(bytes)) return;
-            }
-            catch { }
+            if (File.Exists(HostExePath)) File.Move(HostExePath, old, overwrite: true);
+            File.Move(fresh, HostExePath);
         }
-        var tmp = HostExePath + ".new";
-        File.WriteAllBytes(tmp, bytes);
-        try { File.Move(tmp, HostExePath, overwrite: true); }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // The browser may be running the old host right now; it will be replaced next time.
-            try { File.Delete(tmp); } catch { }
+            Log.Warn("Helper program not replaced: " + ex.Message);
+            if (!File.Exists(HostExePath)) File.Move(old, HostExePath);
+            TryDelete(fresh);
         }
+        TryDelete(old);
+
+        static void TryDelete(string path) { try { File.Delete(path); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } }
     }
 }

@@ -96,12 +96,41 @@ public sealed class DownloadManager : IDisposable
 
     private BrowserRoute _browserRoute;
 
-    /// <summary>Low priority exactly while something downloads (setting "keep the PC responsive"). Switched on before a
-    /// download opens its file, because the disk priority is set on the open file.</summary>
+    /// <summary>Low priority exactly while something downloads, is unpacked or converted (setting "keep the PC responsive").
+    /// Switched on before a download opens its file, because the disk priority is set on the open file.</summary>
     private void UpdateGentleMode()
     {
-        var want = Settings.GentleOnPc && _running.Count > 0;
+        var want = Settings.GentleOnPc && IsBusy;
         if (want != GentleMode.IsOn && !GentleMode.Set(want)) Log.Warn("Priority not changed");
+    }
+
+    private int _fileWork;
+
+    /// <summary>A finished file is being unpacked or converted.</summary>
+    public bool HasFileWork => _fileWork > 0;
+
+    /// <summary>Exiting now would cut something off.</summary>
+    public bool IsBusy => _running.Count > 0 || HasFileWork;
+
+    /// <summary>Unpacking or converting begins; it ends when the result is disposed.</summary>
+    public IDisposable StartFileWork()
+    {
+        _fileWork++;
+        UpdateGentleMode(); // before a tool starts: it inherits the priority
+        return new FileWork(this);
+    }
+
+    private sealed class FileWork(DownloadManager manager) : IDisposable
+    {
+        private bool _ended;
+
+        public void Dispose()
+        {
+            if (_ended) return;
+            _ended = true;
+            manager._fileWork--;
+            manager.UpdateGentleMode();
+        }
     }
 
     // ---------------- loading / saving ----------------

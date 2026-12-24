@@ -104,13 +104,15 @@ internal sealed class PdmApp : Application
         _scheduleTimer.Tick += (_, _) => CheckSchedule();
         _scheduleTimer.Start();
 
-        var tray = _startArgs.Contains("--tray", StringComparer.OrdinalIgnoreCase);
-        if (!tray) Main.Show();
+        bool Told(string arg) => _startArgs.Contains(arg, StringComparer.OrdinalIgnoreCase);
+        if (Told("--background")) Main.ShowActivated = false;
+        if (Told("--minimized")) Main.WindowState = WindowState.Minimized;
+        if (!Told("--tray")) Main.Show();
         HandleArgs(_startArgs, fromStart: true);
 
         Updates = new UpdateService(this);
         Updates.Start();
-        if (_startArgs.Contains("--updated", StringComparer.OrdinalIgnoreCase))
+        if (Told("--updated"))
             Tray.Balloon("PDM", Loc.F("UpdDone", AppPaths.Version), System.Windows.Forms.ToolTipIcon.Info);
 #if UI_TOUR
         if (tour) _ = UiTour.RunAsync(this, tourDir);
@@ -300,7 +302,7 @@ internal sealed class PdmApp : Application
     // ---------------- Firefox ----------------
 
     /// <summary>Puts the embedded Firefox add-on (.xpi) in %LOCALAPPDATA%\PDM\firefox when it changed.</summary>
-    private static void ExtractFirefoxExtension()
+    internal static void ExtractFirefoxExtension()
     {
         using var res = Assembly.GetExecutingAssembly().GetManifestResourceStream("firefox.xpi");
         if (res == null) return;
@@ -350,7 +352,7 @@ internal sealed class PdmApp : Application
     /// release Firefox: then about:debugging is opened for a temporary load and the file's path is copied.
     /// <paramref name="quiet"/>: asked by the add-on itself after a PDM update (no message when Firefox is missing).
     /// </summary>
-    public void InstallFirefoxExtension(bool quiet = false)
+    public static void InstallFirefoxExtension(bool quiet = false)
     {
         var owner = PdmWindow.VisibleOwner();
         var firefox = FindFirefox();
@@ -475,12 +477,13 @@ internal sealed class PdmApp : Application
             Tray.Balloon(Loc.T("NotifyFailed"), item.FileName + "\n" + Loc.ErrorText(item.Error), System.Windows.Forms.ToolTipIcon.Warning, ShowMain);
     }
 
-    private void OnQueueFinished(string queueId)
+    private async void OnQueueFinished(string queueId)
     {
         var action = Settings.FindQueue(queueId)?.PostAction ?? PostQueueAction.None;
         if (action == PostQueueAction.None) return;
+        while (Manager.HasFileWork && !_exiting) await Task.Delay(1000); // the last archive is still being unpacked
         // Exit / sleep / shut down only when nothing else is still downloading.
-        if (Manager.ActiveCount > 0) return;
+        if (Manager.ActiveCount > 0 || _exiting) return;
         if (action == PostQueueAction.ExitApp) { _ = ExitAsync(ask: false, byUser: true); return; }
         new CountdownWindow(this, action).ShowAndActivate();
     }
@@ -554,7 +557,7 @@ internal sealed class PdmApp : Application
     /// </summary>
     public void NoteActivity()
     {
-        var idle = Manager.ActiveCount == 0 && !Windows.OfType<Window>().Any(w => w.IsVisible);
+        var idle = !Manager.IsBusy && !Windows.OfType<Window>().Any(w => w.IsVisible);
         if (!idle)
         {
             _idleSince = DateTime.MaxValue;
@@ -570,11 +573,15 @@ internal sealed class PdmApp : Application
         Native.SetProcessWorkingSetSize(Native.GetCurrentProcess(), -1, -1);
     }
 
+    /// <summary>An update may restart PDM by itself: nothing runs that this would cut off (a shutdown countdown is a window,
+    /// too), and the user is not in the middle of something in one of its windows.</summary>
+    public bool MayRestart => !Manager.IsBusy && !Windows.OfType<Window>().Any(w => w.IsVisible && (w != Main || w.IsActive));
+
     /// <summary>Keeps Windows from sleeping while something downloads (screen may still turn off).</summary>
     public void UpdatePowerState()
     {
         LogLoad();
-        var want = Settings.PreventSleep && Manager.ActiveCount > 0;
+        var want = Settings.PreventSleep && Manager.IsBusy;
         if (want == _keepAwake) return;
         _keepAwake = want;
         Native.SetThreadExecutionState(want ? Native.ES_CONTINUOUS | Native.ES_SYSTEM_REQUIRED : Native.ES_CONTINUOUS);
@@ -737,6 +744,7 @@ internal sealed class PdmApp : Application
     {
         var path = item.FullPath;
         if (string.IsNullOrEmpty(path) || !File.Exists(path) || !_extracting.Add(path)) return;
+        using var work = Manager.StartFileWork();
         try
         {
             var folder = await Archives.ExtractAsync(path);

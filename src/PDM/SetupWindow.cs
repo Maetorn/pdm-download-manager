@@ -42,8 +42,9 @@ internal sealed class SetupWindow : PdmWindow
         ResizeMode = ResizeMode.CanMinimize;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
 
-        _desktop = Ui.Check(Loc.T("SetupDesktop"), true);
-        _startup = Ui.Check(Loc.T("StartWithWindows"), false);
+        // Installing again (to repair or update) starts with what is set now.
+        _desktop = Ui.Check(Loc.T("SetupDesktop"), !Installer.IsInstalled || Installer.HasDesktopLink);
+        _startup = Ui.Check(Loc.T("StartWithWindows"), Installer.IsInstalled && Store.LoadSettings().StartWithWindows);
         _opera = Ui.Check(Loc.T("SetupOpera"), true);
 
         var root = new StackPanel { Margin = new Thickness(20) };
@@ -138,7 +139,7 @@ internal sealed class ExtensionGuideWindow : PdmWindow
         // Firefox installs the add-on from its .xpi file instead of a folder.
         if (PdmApp.FindFirefox() != null)
         {
-            var ff = Ui.Button(Loc.T("AddToFirefox"), (_, _) => ((PdmApp)Application.Current).InstallFirefoxExtension());
+            var ff = Ui.Button(Loc.T("AddToFirefox"), (_, _) => PdmApp.InstallFirefoxExtension());
             ff.Margin = new Thickness(browsers.Children.Count == 0 ? 0 : 6, 0, 0, 0);
             ff.ToolTip = PdmApp.FirefoxXpiPath;
             browsers.Children.Add(ff);
@@ -158,7 +159,7 @@ internal sealed class ExtensionGuideWindow : PdmWindow
         var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         var pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
         string P(params string[] parts) => System.IO.Path.Combine(parts);
-        yield return (Loc.T("OpenOperaExt"), "opera://extensions", [P(local, "Programs", "Opera", "opera.exe"), P(local, "Programs", "Opera", "launcher.exe"), P(local, "Programs", "Opera GX", "opera.exe")]);
+        yield return (Loc.T("OpenOperaExt"), "opera://extensions", [P(local, "Programs", "Opera", "opera.exe"), P(local, "Programs", "Opera", "launcher.exe"), P(local, "Programs", "Opera GX", "opera.exe"), P(pf, "Opera", "opera.exe"), P(pf, "Opera GX", "opera.exe")]);
         yield return (Loc.T("OpenChromeExt"), "chrome://extensions", [P(pf, "Google", "Chrome", "Application", "chrome.exe"), P(pf86, "Google", "Chrome", "Application", "chrome.exe"), P(local, "Google", "Chrome", "Application", "chrome.exe")]);
         yield return (Loc.T("OpenEdgeExt"), "edge://extensions", [P(pf86, "Microsoft", "Edge", "Application", "msedge.exe"), P(pf, "Microsoft", "Edge", "Application", "msedge.exe")]);
     }

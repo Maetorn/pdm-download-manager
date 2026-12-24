@@ -6,6 +6,7 @@ using PDM.Core;
 using PDM.Core.Engine;
 using PDM.Core.Ipc;
 using PDM.Core.Models;
+using PDM.Core.Relay;
 using PDM.Core.Security;
 using PDM.Core.Video;
 
@@ -119,7 +120,7 @@ internal static partial class Program
         await RunAsync("Browser hand-over: the download is saved to disk before PDM answers ok; not its own duplicate", TestPendingHandOver);
         await RunAsync("Archives: .tar.gz extracts with the system tar", TestTarExtract);
         await RunAsync("Proxy: downloads go through the custom proxy (and its login)", TestProxyRouting);
-        await RunAsync("Site login: 401 without login; Basic login only for its own host", TestSiteLogin);
+        await RunAsync("Site login: 401 without login; Basic login only for its own host, also through the browser", TestSiteLogin);
         await RunAsync("Grabber: depth, same site, file types, file behind a page-like link", TestGrabber);
         await RunAsync("Convert: webm (VP9/Opus) → MP4 (H.264/AAC) and → MP3 with FFmpeg", TestConvert);
         await RunAsync("yt-dlp cookies: YouTube without cookies first; login sites with them; the other choice on failure", TestYtDlpCookieChoice);
@@ -139,6 +140,8 @@ internal static partial class Program
         await RunAsync("Browser route: videos of a blocked site and videos refused for this address", Relayed(TestRelayVideo));
         await RunAsync("Tool job: no child processes, limit reads back, closing it ends the tool", TestToolJob);
         await RunAsync("Gentle mode: lower priority without a memory cap", TestGentleMode);
+        await RunAsync("Unpacking and converting: PDM counts as busy and gentle until the last one ends; its tools are gentle, too", TestFileWork);
+        await RunAsync("Browser helper: replaced although a browser is running the old one, which goes on; the same one is left alone", TestHelperReplaced);
         await RunAsync("IPC: named pipe round trip (current-user only)", TestPipe);
         if (hostExe != null && File.Exists(hostExe))
         {
@@ -1601,6 +1604,22 @@ internal static partial class Program
             Eq(DownloadStatus.Completed, ok.Status, "with login (error=" + ok.Error + ")");
             Eq(TestServer.ExpectedSha(size), Sha(ok.FullPath), "sha256");
             m3.Dispose();
+
+            // Through the browser PDM answers the site's question itself, by the same rules.
+            var hub = new RelayHub();
+            using var browser = FakeBrowser.Connect(hub, _srv);
+            settings.Logins.Add(new SiteLogin { Host = "login.test", User = "user", ProtectedPassword = Dpapi.Protect("pass") });
+            NetConfig.Configure(settings);
+            async Task<string> Ask(string url)
+            {
+                _srv.AuthLog.Clear();
+                var (o, _, _) = await Download("", 1, new DownloadJob { Url = new Uri(url), Route = new RelayRoute(hub, FakeBrowser.Opera, always: true) });
+                return (o.Completed ? "ok" : o.ErrorCode) + ": " + string.Join(",", _srv.AuthLog.Select(a => a.Length > 0 ? "login" : "none"));
+            }
+            Eq("ok: none,login", await Ask($"https://login.test/auth/{size}"), "sent when the site asks");
+            Eq("http:401: none", await Ask($"http://login.test/auth/{size}"), "never readable on the way");
+            Eq("http:401: none", await Ask($"https://third.test/auth/{size}"), "not to another site");
+            Eq("http:401: none,login,none", await Ask($"https://login.test/auth/redirect?to=https://third.test/auth/{size}"), "not to the site a redirect leads to");
         }
         finally { NetConfig.Configure(new AppSettings()); }
     }
@@ -1802,6 +1821,70 @@ internal static partial class Program
         // The child keeps touching 120 MB; whoever caps the memory cannot keep it in RAM.
         Assert(gentle.WorkingSetMB >= 100, $"memory is not capped: only {gentle.WorkingSetMB} MB of the window stayed in RAM");
         Assert(gentle.PageFaults < 10 * Math.Max(normal.PageFaults, 20_000), $"no constant paging: {gentle.PageFaults} page faults against {normal.PageFaults}");
+    }
+
+    private static async Task TestFileWork()
+    {
+        var settings = new AppSettings { DownloadFolder = Path.Combine(_work, "file work") };
+        settings.Normalize();
+        Assert(settings.GentleOnPc, "on unless switched off");
+        using var mgr = new DownloadManager(settings, new TestContext());
+        Assert(mgr is { IsBusy: false, HasFileWork: false } && !GentleMode.IsOn, "nothing to do");
+        var archive = mgr.StartFileWork();
+        var conversion = mgr.StartFileWork();
+        Assert(mgr is { IsBusy: true, HasFileWork: true, ActiveCount: 0 } && GentleMode.IsOn, "both run");
+        if (OperatingSystem.IsWindows())
+        {
+            using var tool = WaitingProgram();
+            Eq(ProcessPriorityClass.BelowNormal, tool.PriorityClass, "a tool's priority");
+            await EndAsync(tool);
+        }
+        archive.Dispose();
+        archive.Dispose();
+        Assert(mgr.IsBusy && GentleMode.IsOn, "the conversion still runs");
+        conversion.Dispose();
+        Assert(mgr is { IsBusy: false, HasFileWork: false } && !GentleMode.IsOn, "done");
+        settings.GentleOnPc = false;
+        using (mgr.StartFileWork()) Assert(mgr.IsBusy && !GentleMode.IsOn, "switched off in the settings");
+    }
+
+    /// <summary>A program that runs until <see cref="EndAsync"/>: the system's "sort", which waits for the end of its input.</summary>
+    private static Process WaitingProgram(string? copy = null)
+    {
+        var sort = OperatingSystem.IsWindows() ? Path.Combine(Environment.SystemDirectory, "sort.exe") : "/usr/bin/sort";
+        if (copy != null) File.Copy(sort, copy, overwrite: true);
+        return Process.Start(new ProcessStartInfo(copy ?? sort) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true })!;
+    }
+
+    private static async Task EndAsync(Process program)
+    {
+        program.StandardInput.Close();
+        await program.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    private static async Task TestHelperReplaced()
+    {
+        string helper = NativeHostRegistration.HostExePath, old = helper + ".old";
+        byte[] first = Encoding.UTF8.GetBytes("first version"), second = Encoding.UTF8.GetBytes("second version"), third = Encoding.UTF8.GetBytes("third version");
+        try
+        {
+            Directory.CreateDirectory(AppPaths.HostDir);
+            using var running = WaitingProgram(copy: helper);
+            NativeHostRegistration.EnsureHostExe(new MemoryStream(first));
+            Assert(File.ReadAllBytes(helper).SequenceEqual(first), "replaced");
+            Assert(!running.HasExited, "the old one goes on");
+            NativeHostRegistration.EnsureHostExe(new MemoryStream(second)); // once more, while the name for the old one is still taken
+            Assert(File.ReadAllBytes(helper) is var now && (now.SequenceEqual(second) || OperatingSystem.IsWindows() && now.SequenceEqual(first)), "a complete helper: " + Encoding.UTF8.GetString(now));
+            await EndAsync(running);
+            NativeHostRegistration.EnsureHostExe(new MemoryStream(third));
+            Assert(File.ReadAllBytes(helper).SequenceEqual(third), "replaced again");
+            Eq(Path.GetFileName(helper), string.Join(", ", Directory.GetFiles(AppPaths.HostDir).Select(Path.GetFileName)), "nothing else stays");
+            var written = File.GetLastWriteTimeUtc(helper);
+            await Task.Delay(50);
+            NativeHostRegistration.EnsureHostExe(new MemoryStream(third));
+            Eq(written, File.GetLastWriteTimeUtc(helper), "left alone when it is the same");
+        }
+        finally { Directory.Delete(AppPaths.HostDir, recursive: true); }
     }
 
     private static async Task TestPipe()

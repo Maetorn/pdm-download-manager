@@ -141,7 +141,14 @@ internal sealed class RealBrowser : IDisposable
     public async Task<bool> IsAsleepAsync() => await FindBackgroundAsync() == null;
 
     /// <summary>The extension's background script; null while it sleeps. It cannot fall asleep until <see cref="DetachAsync"/>.</summary>
-    public async Task<string?> BackgroundAsync() => await FindBackgroundAsync() is { } target ? await AttachAsync(target) : null;
+    public async Task<string?> BackgroundAsync()
+    {
+        if (await FindBackgroundAsync() is not { } target) return null;
+        var session = await AttachAsync(target);
+        for (var end = DateTime.UtcNow + Patience; (await RunAsync(session, "typeof chrome")).GetString() != "object"; await Task.Delay(50)) // only just started
+            if (DateTime.UtcNow > end) throw new TimeoutException("the extension's background script did not start");
+        return session;
+    }
 
     /// <summary>CPU time of all the browser's processes so far, in seconds.</summary>
     public async Task<double> CpuSecondsAsync() =>

@@ -36,7 +36,7 @@ namespace PDM.Tests;
 /// /redirect?to=URL – 302 to URL (sets the cookie "hop=1");   /missing – 404
 /// /echo – the request itself, as text: request line, headers, empty line, body
 /// /gzip – 100,000 letters "a", compressed;   /names – headers with raw UTF-8 and Latin-1 bytes
-/// /auth/{size} – like /file/{size} but needs Basic "user:pass" (401 otherwise)
+/// /auth/{size} – like /file/{size} but needs Basic "user:pass" (401 otherwise);   /auth/redirect?to=URL – 302 after the login
 /// /stall.html – 200 text/html with a Content-Length, a few bytes of body and then silence (a server that stops mid-body)
 /// /site/*.html – a small web site for the grabber; /files/{name} – small files; /dl.php – a file behind a page-like link
 /// Absolute-form requests ("GET http://host/… HTTP/1.1") and tunnels (CONNECT; this server then plays the https site) are
@@ -245,6 +245,11 @@ public sealed class TestServer : IDisposable
             if (auth != "Basic " + Convert.ToBase64String(Encoding.ASCII.GetBytes("user:pass")))
             {
                 await Write(s, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"t\"\r\nContent-Length: 0\r\n\r\n");
+                return true;
+            }
+            if (uri.AbsolutePath == "/auth/redirect")
+            {
+                await Write(s, $"HTTP/1.1 302 Found\r\nLocation: {Uri.UnescapeDataString(uri.Query["?to=".Length..])}\r\nContent-Length: 0\r\n\r\n");
                 return true;
             }
             uri = new Uri("http://x/file/" + uri.AbsolutePath["/auth/".Length..] + uri.Query);

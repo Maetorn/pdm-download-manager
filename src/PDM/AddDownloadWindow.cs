@@ -70,7 +70,7 @@ internal sealed class AddDownloadWindow : PdmWindow
         _batch = batch is { Count: > 1 } ? batch : null;
         _browser = new WindowBrowser(app, this, template.BrowserId);
         _byBrowser = template.ViaBrowser ? template.Url : null;
-        Title = _batch != null ? Loc.F("BatchLinks", _batch.Count) : (template.Cookies != null || template.PageUrl != null ? Loc.T("BrowserDownloadTitle") : Loc.T("AddTitle"));
+        Title = _batch != null ? Loc.F("BatchLinks", _batch.Count) : Loc.T(_pending.Count > 0 ? "BrowserDownloadTitle" : "AddTitle");
         Width = 640;
         SizeToContent = SizeToContent.Height;
         ResizeMode = ResizeMode.CanMinimize;
