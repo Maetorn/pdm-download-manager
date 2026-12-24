@@ -47,7 +47,7 @@ public sealed partial class YtDlpRunner
     /// <summary>Engine settings (connections, retries, timeouts). Null = always use yt-dlp's own downloader.</summary>
     public EngineOptions? Engine { get; set; }
 
-    /// <summary>Speed limiters shared with normal downloads.</summary>
+    /// <summary>This download's own speed limit, then the one shared with the others.</summary>
     public SpeedLimiter[] Limiters { get; set; } = [];
 
     private bool IsDirect { get { lock (_directLock) return _plan != null; } }
@@ -212,6 +212,7 @@ public sealed partial class YtDlpRunner
                 UserAgent = string.IsNullOrWhiteSpace(stream.UserAgent) ? EngineOptions.DefaultUserAgent : stream.UserAgent!,
                 Referrer = stream.Referer ?? (_useStream ? _url : _referrer),
                 Cookies = _withCookies ? PDM.Core.Engine.Cookies.Build(BrowserCookies) : null,
+                Route = Route,
                 TempPath = part,
             };
             if (saved != null)
@@ -253,7 +254,7 @@ public sealed partial class YtDlpRunner
                 Log.Warn($"Video: direct download of stream {i} failed ({outcome.Error} {outcome.HttpStatus})");
                 if (outcome.Error is not (DownloadErrorKind.ContentChanged or DownloadErrorKind.RangeUnsupported)) SavePart(state, key, job, engine.SnapshotSegments(), done: false);
                 // Out of space or no connection: yt-dlp's downloader would not get further. The parts stay for the next try.
-                return outcome.Error is DownloadErrorKind.DiskFull or DownloadErrorKind.Network ? outcome : null;
+                return outcome.Error is DownloadErrorKind.DiskFull or DownloadErrorKind.Network or DownloadErrorKind.Browser ? outcome : null;
             }
             lock (_directLock)
             {
@@ -358,7 +359,7 @@ public sealed partial class YtDlpRunner
         a.Add("--");
         a.Add(Source);
         psi.Environment["PYTHONIOENCODING"] = "utf-8";
-        ApplyNetwork(psi);
+        ApplyNetwork(psi, ToolProxy);
 
         using var p = Process.Start(psi)!;
         using var job = ToolJob.Contain(p, singleProcess: false); // yt-dlp may start Deno/FFmpeg; ends with PDM

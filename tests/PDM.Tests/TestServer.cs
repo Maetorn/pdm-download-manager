@@ -17,12 +17,18 @@ namespace PDM.Tests;
 ///   etag2     – ETag/content seed "v2" (simulates a changed file)
 ///   noetag    – content seed "v2" with no ETag at all (a changed file whose server dropped the validator)
 ///   slow      – 64 KB pauses of 20 ms
+///   crawl     – 16 KB pauses of 200 ms (80 KB/s per connection)
 ///   name      – Content-Disposition with a UTF-8 file name
 ///   cookie    – require Cookie "session=abc" (403 otherwise)
 ///   forbidden – always 403
 ///   hang      – accepts the request and never answers (no headers)
+///   vpn       – 403 unless the request came through the FakeBrowser (a site that does not serve this address)
+///   vpnpage   – the same, but a web page with status 200 instead of the 403
+///   two       – sends to two connections at a time; hangs up on any other without an answer
+///   twohang   – the same, but the others wait for an answer that never comes
 ///   plain     – all zeros instead of the position pattern (as fast as the connection allows, for speed measurements)
-/// /redirect?to=URL – 302 to URL;   /missing – 404
+/// /redirect?to=URL – 302 to URL (sets the cookie "hop=1");   /missing – 404
+/// /echo – the request itself, as text: request line, headers, empty line, body
 /// /auth/{size} – like /file/{size} but needs Basic "user:pass" (401 otherwise)
 /// /stall.html – 200 text/html with a Content-Length, a few bytes of body and then silence (a server that stops mid-body)
 /// /site/*.html – a small web site for the grabber; /files/{name} – small files; /dl.php – a file behind a page-like link
@@ -167,7 +173,20 @@ public sealed class TestServer : IDisposable
 
         if (uri.AbsolutePath == "/redirect")
         {
-            await Write(s, $"HTTP/1.1 302 Found\r\nLocation: {query["to"]}\r\nContent-Length: 0\r\n\r\n");
+            await Write(s, $"HTTP/1.1 302 Found\r\nLocation: {query["to"]}\r\nSet-Cookie: hop=1; Path=/\r\nContent-Length: 0\r\n\r\n");
+            return true;
+        }
+        if (uri.AbsolutePath == "/echo")
+        {
+            var received = new byte[int.Parse(headers.GetValueOrDefault("content-length", "0"))];
+            await s.ReadExactlyAsync(received);
+            var answer = Encoding.UTF8.GetBytes(head + Encoding.UTF8.GetString(received));
+            await Write(s, $"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n" +
+                (query["chunked"] != null ? "Transfer-Encoding: chunked\r\n\r\n" : $"Content-Length: {answer.Length}\r\n\r\n"));
+            if (parts[0] == "HEAD") return true;
+            if (query["chunked"] != null) await Write(s, answer.Length.ToString("x") + "\r\n");
+            await s.WriteAsync(answer);
+            if (query["chunked"] != null) await Write(s, "\r\n0\r\n\r\n");
             return true;
         }
         if (uri.AbsolutePath.StartsWith("/auth/"))
@@ -213,12 +232,20 @@ public sealed class TestServer : IDisposable
         var seed = modes.Contains("etag2") || modes.Contains("noetag") ? 2 : 0;
         var etag = modes.Contains("etag2") ? "\"v2\"" : "\"v1\"";
 
-        if (modes.Contains("hang"))
+        var viaBrowser = headers.ContainsKey("x-via");
+        if (modes.Contains("vpnpage") && !viaBrowser)
+        {
+            await Write(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 9\r\n\r\n<p>no</p>");
+            return true;
+        }
+        var busy = Volatile.Read(ref _activeBodies) >= 2;
+        if (modes.Contains("two") && busy) return false;
+        if (modes.Contains("hang") || modes.Contains("twohang") && busy)
         {
             try { await Task.Delay(TimeSpan.FromSeconds(30), _cts.Token); } catch (OperationCanceledException) { }
             return false;
         }
-        if (modes.Contains("forbidden") || (modes.Contains("cookie") && !headers.GetValueOrDefault("cookie", "").Contains("session=abc")))
+        if (modes.Contains("forbidden") || modes.Contains("vpn") && !viaBrowser || (modes.Contains("cookie") && !headers.GetValueOrDefault("cookie", "").Contains("session=abc")))
         {
             await Write(s, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
             return true;
@@ -258,7 +285,7 @@ public sealed class TestServer : IDisposable
 
         var dropAfter = modes.Contains("drop") && count <= 6 ? 256 * 1024 : long.MaxValue;
         var plain = modes.Contains("plain");
-        var buf = new byte[plain ? 1024 * 1024 : 64 * 1024];
+        var buf = new byte[plain ? 1024 * 1024 : modes.Contains("crawl") ? 16 * 1024 : 64 * 1024];
         long sent = 0;
         var active = Interlocked.Increment(ref _activeBodies);
         for (int seen; (seen = Volatile.Read(ref _maxConcurrent)) < active && Interlocked.CompareExchange(ref _maxConcurrent, active, seen) != seen;) { }
@@ -288,6 +315,7 @@ public sealed class TestServer : IDisposable
             sent += n;
             pos += n;
             if (modes.Contains("slow")) await Task.Delay(20);
+            if (modes.Contains("crawl")) await Task.Delay(200);
         }
         }
         finally

@@ -79,6 +79,7 @@ public sealed class DownloadItem : INotifyPropertyChanged
     private int _speedLimitKBps;
     private string? _queueId;
     private DateTime? _retryAt;
+    private bool _viaBrowser;
 
     public Guid Id { get; set; } = Guid.NewGuid();
 
@@ -141,6 +142,13 @@ public sealed class DownloadItem : INotifyPropertyChanged
 
     /// <summary>Browser cookies for this download, DPAPI-encrypted (current user). Removed when the download finishes.</summary>
     public string? ProtectedCookies { get; set; }
+
+    /// <summary>The browser that handed this over and can fetch it in PDM's place; null = none, or one that cannot.</summary>
+    public string? BrowserId { get; set; }
+
+    /// <summary>PDM's own connection cannot get this one, the browser's can.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ViaBrowser { get => _viaBrowser; set => Set(ref _viaBrowser, value); }
 
     public VideoOptions? Video { get; set; }
 

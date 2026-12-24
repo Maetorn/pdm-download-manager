@@ -53,6 +53,11 @@ public static partial class VideoErrors
     public static bool WorthAnotherTry(DownloadOutcome o) =>
         !o.Completed && !o.Cancelled && (o.Error == DownloadErrorKind.HttpStatus || o.Error == DownloadErrorKind.Video && o.Detail is not (Geo or Drm));
 
+    /// <summary>The site cannot be reached from this PC or does not serve its address: through the browser, with its VPN, it
+    /// may work.</summary>
+    public static bool BrowserMayHelp(DownloadOutcome o) =>
+        !o.Completed && !o.Cancelled && (o.Error == DownloadErrorKind.Network || o.Error == DownloadErrorKind.Video && o.Detail is Geo or Refused or Gone);
+
     /// <summary>yt-dlp's message without its prefix, the request to report a bug and the Python class names.</summary>
     public static string Clean(string error)
     {

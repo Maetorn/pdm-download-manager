@@ -11,7 +11,7 @@ using PDM.Core.Video;
 
 namespace PDM.Tests;
 
-internal static class Program
+internal static partial class Program
 {
     private static int _pass, _fail;
     private static readonly List<string> Report = new();
@@ -115,6 +115,17 @@ internal static class Program
         await RunAsync("Convert: webm (VP9/Opus) → MP4 (H.264/AAC) and → MP3 with FFmpeg", TestConvert);
         await RunAsync("yt-dlp cookies: YouTube without cookies first; login sites with them; the other choice on failure", TestYtDlpCookieChoice);
         await RunAsync("Video: no useless second run, HLS pieces in parallel, the stream the browser found when a page fails", TestVideoRecovery);
+        await RunAsync("Engine: a server that serves only two connections → fewer are used; one that never answers → network error", TestFewConnectionsAllowed);
+        await RunAsync("Browser route: requests and answers arrive unchanged, flow control, cancel, browser closed", TestRelaySession);
+        await RunAsync("Browser route: garbage or too much data from the browser's side", TestRelayGarbage);
+        await RunAsync("Browser route: which browser a job may use; those not needed are let go", TestRelayHub);
+        Run("Browser route: who may connect, which browser a link came from, PDM's answer", TestRelayBridge);
+        await RunAsync("Browser route: a site only the browser can reach → downloaded through it, SHA-256, cookies per host", Relayed(TestRelayDownload));
+        await RunAsync("Browser route: used only when PDM's own connection cannot get the file and the browser can", Relayed(TestRelayRules));
+        await RunAsync("Browser route: extension reloaded → goes on; browser closed → says so and continues later", Relayed(TestRelayBrowserLeaves));
+        await RunAsync("Browser route: the list asks for the browser, waits for it, goes on when it is back, lets it go; the setting", Relayed(TestRelayManager));
+        await RunAsync("Browser route: local proxy for yt-dlp (http, https, POST, chunked; password needed)", Relayed(TestRelayProxy));
+        await RunAsync("Browser route: videos of a blocked site and videos refused for this address", Relayed(TestRelayVideo));
         await RunAsync("Tool job: no child processes, limit reads back, closing it ends the tool", TestToolJob);
         await RunAsync("Gentle mode: lower priority without a memory cap", TestGentleMode);
         await RunAsync("IPC: named pipe round trip (current-user only)", TestPipe);
@@ -124,6 +135,7 @@ internal static class Program
             await RunAsync("4b Native host exe: rejects bad origin argument", () => TestNativeHostBadOrigin(hostExe));
             await RunAsync("4c Native host exe: Firefox (manifest path + our add-on ID) accepted, other add-ons refused", () => TestNativeHostFirefox(hostExe));
             await RunAsync("4d Native host exe: after the user closed PDM an automatic capture is not answered by starting it again", () => TestNativeHostClosedByUser(hostExe));
+            await RunAsync("4e Native host exe: connects the browser's fetching with PDM; ends with either side", Relayed(() => TestNativeHostRelay(hostExe)));
         }
         else
         {
@@ -177,7 +189,14 @@ internal static class Program
     private static void Note(string text) => Report.Add("      " + text);
     private static void Pass(string name) { _pass++; Report.Add("PASS  " + name); Console.Write('.'); }
     private static void Skip(string name, string reason) { _skip++; Report.Add($"SKIP  {name}\n      {reason}"); Console.Write('s'); }
-    private static void Fail(string name, Exception ex) { _fail++; Report.Add($"FAIL  {name}\n      {ex.GetType().Name}: {ex.Message}"); Console.Write('F'); }
+    private static void Fail(string name, Exception ex)
+    {
+        _fail++;
+        Report.Add($"FAIL  {name}\n      {ex.GetType().Name}: {ex.Message}");
+        // What PDM itself wrote down shortly before usually explains it.
+        try { foreach (var line in Directory.GetFiles(AppPaths.LogDir, "*.log").SelectMany(File.ReadLines).TakeLast(6)) Report.Add("      log: " + line); } catch (IOException) { }
+        Console.Write('F');
+    }
 
     private static void Assert(bool cond, string message) { if (!cond) throw new Exception(message); }
     private static void Eq<T>(T expected, T actual, string what) { if (!EqualityComparer<T>.Default.Equals(expected, actual)) throw new Exception($"{what}: expected '{expected}', got '{actual}'"); }
@@ -889,7 +908,7 @@ internal static class Program
         job ??= new DownloadJob { Url = new Uri(url) };
         var options = new EngineOptions { Connections = connections, MaxRetries = 8, RetryDelayScale = 0.05, StallTimeout = TimeSpan.FromSeconds(10), MaxRequestBytes = maxRequestBytes };
         if (closePieces > 0) (options.KeepWritesClose, options.ClosePieceBytes) = (true, closePieces);
-        var dl = new HttpDownloader(job, options, new[] { limiter, ownLimiter }.OfType<SpeedLimiter>().ToArray());
+        var dl = new HttpDownloader(job, options, new[] { ownLimiter, limiter }.OfType<SpeedLimiter>().ToArray());
         dl.ResolveTempPath = _ => path;
         var run = dl.RunAsync(ct);
         if (during != null) await during(dl);
@@ -1144,22 +1163,27 @@ internal static class Program
 
     private static async Task TestSharedLimitNotWasted()
     {
-        // Shared 2 MB/s. Download A also has its own 128 KB/s limit; B has none. A must not use up the shared limit
-        // while it waits for its own (before the fix B got almost nothing), so B gets nearly 2 MB/s.
-        var shared = new SpeedLimiter { BytesPerSecond = 2 * 1024 * 1024 };
-        var own = new SpeedLimiter { BytesPerSecond = 128 * 1024 };
-        using var stopA = new CancellationTokenSource();
-        var a = Download($"{_srv.Base}/file/{64L * 1024 * 1024}", 4, ct: stopA.Token, limiter: shared, ownLimiter: own);
-        await Task.Delay(300);
-        const long size = 4L * 1024 * 1024;
-        var sw = Stopwatch.StartNew();
-        var (o, path, _) = await Download($"{_srv.Base}/file/{size}", 4, limiter: shared);
-        sw.Stop();
-        stopA.Cancel();
-        try { await a; } catch { }
-        Assert(o.Completed, "completed");
-        Eq(TestServer.ExpectedSha(size), Sha(path), "sha256");
-        Assert(sw.Elapsed.TotalSeconds < 3.5, $"B took {sw.Elapsed.TotalSeconds:F2}s for 4 MB under a 2 MB/s shared limit (A wasted the shared limit)");
+        // Shared 2 MB/s. A needs only a little of it: because of its own limit of 128 KB/s, or because its server gives no
+        // more than 640 KB/s to its 8 connections. What A does not use has to reach B, so B takes 2 to 3 s for its 4 MB. (A
+        // used to take whole portions of the shared limit, keep them while it waited, and lose a part when giving them back.)
+        foreach (var (what, mode, connections, ownRate) in new[] { ("its own limit", "", 4, 128 * 1024), ("a slow server", "?mode=crawl", 8, 0) })
+        {
+            var shared = new SpeedLimiter { BytesPerSecond = 2 * 1024 * 1024 };
+            var own = new SpeedLimiter { BytesPerSecond = ownRate };
+            using var stopA = new CancellationTokenSource();
+            var a = Download($"{_srv.Base}/file/{64L * 1024 * 1024}{mode}", connections, ct: stopA.Token, limiter: shared, ownLimiter: own);
+            await Task.Delay(300);
+            const long size = 4L * 1024 * 1024;
+            var sw = Stopwatch.StartNew();
+            var (o, path, _) = await Download($"{_srv.Base}/file/{size}", 4, limiter: shared);
+            sw.Stop();
+            stopA.Cancel();
+            try { await a; } catch { }
+            Assert(o.Completed, "completed");
+            Eq(TestServer.ExpectedSha(size), Sha(path), "sha256");
+            Note($"beside a download held back by {what}: 4 MB in {sw.Elapsed.TotalSeconds:F2} s");
+            Assert(sw.Elapsed.TotalSeconds < 3.5, $"B took {sw.Elapsed.TotalSeconds:F2}s for 4 MB under a 2 MB/s shared limit beside a download held back by {what}");
+        }
     }
 
     private static async Task TestSharedLimitTotal()
@@ -1700,13 +1724,13 @@ internal static class Program
     private static async Task TestPipe()
     {
         var name = "PDM.test." + Guid.NewGuid().ToString("N");
-        using var server = new PipeServer(name, req => Task.FromResult(Encoding.UTF8.GetBytes("{\"echo\":" + req.Length + "}")));
+        using var server = new PipeServer(name, (req, _, _) => Task.FromResult<byte[]?>(Encoding.UTF8.GetBytes("{\"echo\":" + req.Length + "}")));
         server.Start();
         Assert(server.Running, "server running");
         var reply = await PipeClient.SendAsync(name, Encoding.UTF8.GetBytes("{\"type\":\"ping\"}"), TimeSpan.FromSeconds(2));
         Eq("{\"echo\":15}", Encoding.UTF8.GetString(reply!), "reply");
         // A second server with the same name must not be able to take over.
-        using var squatter = new PipeServer(name, _ => Task.FromResult(Array.Empty<byte>()));
+        using var squatter = new PipeServer(name, (_, _, _) => Task.FromResult<byte[]?>([]));
         squatter.Start();
         Assert(!squatter.Running, "second server with same name refused");
     }
@@ -1731,12 +1755,12 @@ internal static class Program
     {
         // The host talks to the real per-user pipe name, so run a test server under that name.
         string? seenOrigin = null;
-        using var server = new PipeServer(AppPaths.PipeName, req =>
+        using var server = new PipeServer(AppPaths.PipeName, (req, _, _) =>
         {
             var msg = BridgeProtocol.Parse(req, Allowed);
             using var doc = JsonDocument.Parse(req);
             seenOrigin = doc.RootElement.GetProperty("origin").GetString();
-            return Task.FromResult(msg is DownloadMessage d ? BridgeProtocol.Ok(d.Items.Count) : BridgeProtocol.Ok());
+            return Task.FromResult<byte[]?>(msg is DownloadMessage d ? BridgeProtocol.Ok(d.Items.Count) : BridgeProtocol.Ok());
         });
         server.Start();
         if (!server.Running) throw new Exception("PDM app seems to be running (pipe name taken) — close it to run this test");
@@ -1750,11 +1774,11 @@ internal static class Program
     private static async Task TestNativeHostFirefox(string hostExe)
     {
         string? seenOrigin = null;
-        using var server = new PipeServer(AppPaths.PipeName, req =>
+        using var server = new PipeServer(AppPaths.PipeName, (req, _, _) =>
         {
             using var doc = JsonDocument.Parse(req);
             seenOrigin = doc.RootElement.GetProperty("origin").GetString();
-            return Task.FromResult(BridgeProtocol.Parse(req, [ExtensionInfo.Origin, ExtensionInfo.FirefoxId]) is PingMessage ? BridgeProtocol.Ok() : BridgeProtocol.Error("type"));
+            return Task.FromResult<byte[]?>(BridgeProtocol.Parse(req, [ExtensionInfo.Origin, ExtensionInfo.FirefoxId]) is PingMessage ? BridgeProtocol.Ok() : BridgeProtocol.Error("type"));
         });
         server.Start();
         if (!server.Running) throw new Exception("PDM app seems to be running (pipe name taken) — close it to run this test");
@@ -1775,7 +1799,7 @@ internal static class Program
     private static async Task TestNativeHostClosedByUser(string hostExe)
     {
         // No PDM is listening (a test server that is stopped again at once proves the pipe name is free).
-        using (var probe = new PipeServer(AppPaths.PipeName, _ => Task.FromResult(BridgeProtocol.Ok())))
+        using (var probe = new PipeServer(AppPaths.PipeName, (_, _, _) => Task.FromResult<byte[]?>(BridgeProtocol.Ok())))
         {
             probe.Start();
             if (!probe.Running) throw new Exception("PDM app seems to be running (pipe name taken) — close it to run this test");

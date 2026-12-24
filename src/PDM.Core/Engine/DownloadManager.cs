@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using PDM.Core.Models;
+using PDM.Core.Relay;
 using PDM.Core.Security;
 using PDM.Core.Video;
 
@@ -19,6 +20,7 @@ public sealed class DownloadManager : IDisposable
         public required CancellationTokenSource Cts;
         public HttpDownloader? Http;
         public YtDlpRunner? Video;
+        public RelayRoute? Route;
         public Task? Task;
         public long LastBytes;
         public DateTime LastTick = DateTime.UtcNow;
@@ -41,6 +43,8 @@ public sealed class DownloadManager : IDisposable
     public AppSettings Settings { get; private set; }
     public SpeedLimiter GlobalLimiter { get; } = new();
     public ToolManager Tools { get; }
+    /// <summary>The browsers that can fetch for PDM at the moment.</summary>
+    public RelayHub Browsers { get; } = new();
 
     /// <summary>Raised on the owner thread.</summary>
     public event Action<DownloadItem>? Completed;
@@ -66,7 +70,12 @@ public sealed class DownloadManager : IDisposable
         // Idle (nothing running, no retry waiting) the timer does not wake the UI thread at all.
         _tickTimer = new Timer(_ => { if (_running.Count > 0 || _retriesPending || TotalSpeed > 0) Post(Tick); }, null, 500, 500);
         System.Net.NetworkInformation.NetworkChange.NetworkAvailabilityChanged += OnNetworkChanged;
-        _saveTimer = new Timer(_ => SaveCheckpoint(), null, 5000, 5000);
+        Browsers.Connected += client => Post(() => ContinueWithBrowser(client));
+        _saveTimer = new Timer(_ =>
+        {
+            SaveCheckpoint();
+            if (!Browsers.IsEmpty) Post(() => LetBrowsersGo(TimeSpan.FromSeconds(20)));
+        }, null, 5000, 5000);
     }
 
     public void ApplySettings(AppSettings settings)
@@ -182,6 +191,8 @@ public sealed class DownloadManager : IDisposable
             Referrer = req.Referrer,
             PageUrl = req.PageUrl,
             UserAgent = req.UserAgent,
+            BrowserId = req.BrowserId,
+            ViaBrowser = req.ViaBrowser,
             FileName = name ?? FileNames.Sanitize(FileNames.FromUrl(req.Url)),
             AutoName = name == null,
             Folder = string.IsNullOrWhiteSpace(req.Folder) ? "" : req.Folder!,
@@ -275,7 +286,7 @@ public sealed class DownloadManager : IDisposable
     public void Pause(DownloadItem item)
     {
         if (_running.TryGetValue(item.Id, out var r)) r.Cts.Cancel();
-        else if (item.Status is DownloadStatus.Queued) item.Status = DownloadStatus.Paused;
+        else if (item.Status is DownloadStatus.Queued || WaitsForBrowser(item)) item.Status = DownloadStatus.Paused;
         item.RetryAt = null; // the user stopped it: no automatic retry
         MarkDirty();
     }
@@ -347,9 +358,77 @@ public sealed class DownloadManager : IDisposable
         });
     }
 
+    // ---------------- through the browser ----------------
+
+    /// <summary>The way into the internet for a job from this browser (null: added in PDM) under the current setting; null =
+    /// PDM's own connection only.</summary>
+    public RelayRoute? RouteFor(string? browserId, bool neededBefore = false) =>
+        Settings.BrowserRoute == BrowserRoute.Never ? null : new RelayRoute(Browsers, browserId, Settings.BrowserRoute == BrowserRoute.Always, neededBefore);
+
+    /// <summary>Stopped only because the browser is closed: goes on by itself when it is back.</summary>
+    public static bool WaitsForBrowser(DownloadItem item) => item.Status == DownloadStatus.Error && item.Error == "browser";
+
+    private void ContinueWithBrowser(string client)
+    {
+        foreach (var item in Items.Where(i => WaitsForBrowser(i) && Browsers.CanServe(client, i.BrowserId)).ToList()) Resume(item);
+    }
+
+    private readonly Dictionary<string, int> _held = new(StringComparer.Ordinal);
+
+    /// <summary>Keeps a browser connected while a window works with something from it. Owner thread, like the result.</summary>
+    public IDisposable HoldBrowser(string? browserId)
+    {
+        if (browserId != null) _held[browserId] = _held.GetValueOrDefault(browserId) + 1;
+        return new Hold(() => { if (browserId != null && --_held[browserId] == 0) _held.Remove(browserId); });
+    }
+
+    private sealed class Hold(Action release) : IDisposable
+    {
+        private Action? _release = release;
+        public void Dispose() => Interlocked.Exchange(ref _release, null)?.Invoke();
+    }
+
+    /// <summary>
+    /// Whether this browser has to be connected. PDM cannot call it, only answer it, so it stays connected for everything
+    /// that needs it now or can need it later: what is open in a window, what runs (until PDM's own connection has turned out
+    /// to do), and what is unfinished and goes through the browser.
+    /// </summary>
+    public bool NeedsBrowser(string browserId)
+    {
+        if (Settings.BrowserRoute == BrowserRoute.Never) return false;
+        if (_held.ContainsKey(browserId)) return true;
+        foreach (var item in Items)
+        {
+            if (item.Status == DownloadStatus.Completed || !(_running.TryGetValue(item.Id, out var r) ? r.Route?.WantsBrowser == true : MayNeedBrowser(item))) continue;
+            if (Browsers.CanServe(browserId, item.BrowserId)) return true;
+        }
+        return false;
+    }
+
+    private bool MayNeedBrowser(DownloadItem item)
+    {
+        if (item.Status == DownloadStatus.Error) return WaitsForBrowser(item) || item.RetryAt != null && item.ViaBrowser;
+        return item.ViaBrowser || Settings.BrowserRoute == BrowserRoute.Always
+            || item.BrowserId != null && item.DownloadedBytes == 0; // had no turn yet: nobody knows whether PDM's own connection will do
+    }
+
+    /// <summary>The answer to a browser that asks: should it connect now?</summary>
+    public bool WantsBrowser(string? browserId) => browserId != null && NeedsBrowser(browserId) && Browsers.Find(browserId) == null;
+
+    /// <summary>Lets browsers go that have had nothing to do for this long and are not needed.</summary>
+    public void LetBrowsersGo(TimeSpan idle) => Browsers.CloseIdle(NeedsBrowser, idle);
+
+    /// <summary>What the run has found out about the way into the internet.</summary>
+    private static void NoteRoute(Running run)
+    {
+        if (run.Route is not { } route) return;
+        run.Item.ViaBrowser = route.Needed;
+        run.Item.BrowserId = route.Client;
+    }
+
     public void PauseAll()
     {
-        foreach (var item in Items.Where(i => i.Status == DownloadStatus.Queued)) item.Status = DownloadStatus.Paused;
+        foreach (var item in Items.Where(i => i.Status == DownloadStatus.Queued || WaitsForBrowser(i))) item.Status = DownloadStatus.Paused;
         foreach (var item in Items) item.RetryAt = null; // stopped by the user: no automatic retry either
         foreach (var r in _running.Values.ToList()) r.Cts.Cancel();
         MarkDirty();
@@ -371,7 +450,7 @@ public sealed class DownloadManager : IDisposable
         foreach (var item in Items.Where(i => i.QueueId == queueId))
         {
             if (_running.TryGetValue(item.Id, out var r)) r.Cts.Cancel();
-            else if (item.Status == DownloadStatus.Queued) item.Status = DownloadStatus.Paused;
+            else if (item.Status == DownloadStatus.Queued || WaitsForBrowser(item)) item.Status = DownloadStatus.Paused;
             item.RetryAt = null; // a stopped queue must not start again through an automatic retry
         }
         MarkDirty();
@@ -540,7 +619,7 @@ public sealed class DownloadManager : IDisposable
         item.Status = DownloadStatus.Connecting;
         item.Error = null;
         item.StatusDetail = null;
-        var run = new Running { Item = item, Cts = new CancellationTokenSource(), LastBytes = item.DownloadedBytes };
+        var run = new Running { Item = item, Cts = new CancellationTokenSource(), LastBytes = item.DownloadedBytes, Route = RouteFor(item.BrowserId, item.ViaBrowser) };
         run.Limiter.BytesPerSecond = item.SpeedLimitKBps * 1024L;
         item.RetryAt = null;
         lock (_running) _running[item.Id] = run;
@@ -554,9 +633,10 @@ public sealed class DownloadManager : IDisposable
             run.Video = new YtDlpRunner(Tools, item.Url, item.Folder, item.Video ?? new VideoOptions(), item.Referrer)
             {
                 JobId = item.Id,
+                Route = run.Route,
                 // Streams are fetched by our own multi-connection engine when possible.
                 Engine = MakeOptions(item),
-                Limiters = [GlobalLimiter, run.Limiter],
+                Limiters = [run.Limiter, GlobalLimiter],
                 RateLimitBytes = EffectiveLimit(item),
                 UserAgent = item.UserAgent,
                 BrowserCookies = Cookies.Deserialize(Dpapi.Unprotect(item.ProtectedCookies)),
@@ -599,6 +679,8 @@ public sealed class DownloadManager : IDisposable
             Referrer = item.Referrer,
             UserAgent = !string.IsNullOrWhiteSpace(Settings.CustomUserAgent) ? Settings.CustomUserAgent : item.UserAgent ?? EngineOptions.DefaultUserAgent,
             Cookies = cookies,
+            Route = run.Route,
+            ExpectedType = item.ContentType,
             TempPath = hasProgress ? item.TempPath : null,
             TotalBytes = item.TotalBytes,
             SupportsRanges = item.SupportsResume,
@@ -615,7 +697,7 @@ public sealed class DownloadManager : IDisposable
         var takenPaths = Items.Where(i => i != item && i.Status != DownloadStatus.Completed).Select(i => i.FullPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var oldTemp = item.TempPath;
 
-        var dl = new HttpDownloader(job, MakeOptions(item), GlobalLimiter, run.Limiter);
+        var dl = new HttpDownloader(job, MakeOptions(item), run.Limiter, GlobalLimiter);
         run.Http = dl;
         dl.Status = s => Post(() => item.StatusDetail = s); // "changed"; waiting for a retry is read in Tick
         dl.Probed = info => Post(() =>
@@ -745,6 +827,7 @@ public sealed class DownloadManager : IDisposable
         if (!Items.Contains(item)) { Pump(); return; } // removed meanwhile
 
         if (segments is { Count: > 0 }) item.Segments = segments;
+        NoteRoute(run);
         if (_shuttingDown && outcome.Cancelled)
         {
             item.Status = DownloadStatus.Queued; // continue on next start
@@ -869,6 +952,9 @@ public sealed class DownloadManager : IDisposable
                 r.Item.StatusDetail = r.Video.Stage;
             }
             else continue;
+            NoteRoute(r);
+            if (r.Route?.IsWaiting == true) r.Item.StatusDetail = "browser";
+            else if (r.Item.StatusDetail == "browser") r.Item.StatusDetail = null;
 
             var dt = (now - r.LastTick).TotalSeconds;
             if (dt > 0.2)

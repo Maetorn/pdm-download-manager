@@ -7,6 +7,7 @@ using System.Globalization;
 using System.Linq;
 using System.Reflection;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Interop;
@@ -15,6 +16,7 @@ using PDM.Core;
 using PDM.Core.Engine;
 using PDM.Core.Ipc;
 using PDM.Core.Models;
+using PDM.Core.Relay;
 using PDM.Core.Security;
 
 namespace PDM;
@@ -128,53 +130,68 @@ internal sealed class PdmApp : Application
         o != null && o.Length == 52 && o.StartsWith("chrome-extension://", StringComparison.Ordinal) && o.EndsWith('/') && o[19..51].All(c => c is >= 'a' and <= 'p');
 
     /// <summary>Runs on a pipe thread. Answers right away; UI work is posted to the dispatcher.</summary>
-    private Task<byte[]> HandleBridgeAsync(byte[] request)
+    private async Task<byte[]?> HandleBridgeAsync(byte[] request, Stream connection, CancellationToken ct)
     {
         BridgeMessage msg;
         try { msg = BridgeProtocol.Parse(request, _allowedOrigins); }
         catch (BridgeException ex)
         {
             Log.Warn("Bridge message rejected: " + ex.Code);
-            return Task.FromResult(BridgeProtocol.Error(ex.Code));
+            return BridgeProtocol.Error(ex.Code);
         }
 
         switch (msg)
         {
-            case PingMessage:
-                return Task.FromResult(BridgeProtocol.Ok());
+            case PingMessage { Client: null }:
+                return BridgeProtocol.Ok();
+            case PingMessage p:
+                return await OnUiAsync(() => true, 0, p.Client);
+            case RelayMessage when Settings.BrowserRoute == BrowserRoute.Never:
+                return BridgeProtocol.Error("relay");
+            case RelayMessage r:
+                await Manager.Browsers.ServeAsync(connection, r.Client, ct);
+                return null;
             case ShowMessage:
-                Dispatcher.BeginInvoke(ShowMain);
-                return Task.FromResult(BridgeProtocol.Ok());
+                _ = Dispatcher.BeginInvoke(ShowMain);
+                return BridgeProtocol.Ok();
             case ArgsMessage a:
-                Dispatcher.BeginInvoke(() => HandleArgs(a.Args, fromStart: false));
-                return Task.FromResult(BridgeProtocol.Ok());
+                _ = Dispatcher.BeginInvoke(() => HandleArgs(a.Args, fromStart: false));
+                return BridgeProtocol.Ok();
             // The extension cancels the browser's own download when PDM says ok, so ok is only sent once PDM really
             // has it (added to the list, or its window is open). Anything else answers an error and the browser keeps it.
             case DownloadMessage d:
-                return OnUiAsync(() => HandleDownloads(d), BridgeProtocol.Ok(d.Items.Count), saved: true);
+                return await OnUiAsync(() => HandleDownloads(d), d.Items.Count, d.Items[0].BrowserId, saved: true);
             case VideoMessage v:
-                return OnUiAsync(() =>
+                return await OnUiAsync(() =>
                 {
                     new VideoWindow(this, v).ShowAndActivate();
                     return true;
-                }, BridgeProtocol.Ok(1));
+                }, 1, v.BrowserId);
             case UpdateExtensionMessage { Firefox: true }:
-                Dispatcher.BeginInvoke(() => InstallFirefoxExtension(quiet: true));
-                return Task.FromResult(BridgeProtocol.Ok());
+                _ = Dispatcher.BeginInvoke(() => InstallFirefoxExtension(quiet: true));
+                return BridgeProtocol.Ok();
             default:
-                return Task.FromResult(BridgeProtocol.Error("type"));
+                return BridgeProtocol.Error("type");
         }
     }
 
-    /// <summary>Runs <paramref name="act"/> on the UI thread; <paramref name="ok"/> if it succeeded, an error otherwise.
+    /// <summary>Runs <paramref name="act"/> on the UI thread and answers with ok if it succeeded, else with an error.
+    /// <paramref name="client"/>: the browser that asks; the answer also says whether PDM needs a connection to it.
     /// <paramref name="saved"/>: only answers once the download list is on the disk (without holding up the window).</summary>
-    private async Task<byte[]> OnUiAsync(Func<bool> act, byte[] ok, bool saved = false)
+    private async Task<byte[]> OnUiAsync(Func<bool> act, int accepted, string? client, bool saved = false)
     {
         try
         {
-            if (!await Dispatcher.InvokeAsync(act)) return BridgeProtocol.Error("app");
+            var relay = false;
+            var done = await Dispatcher.InvokeAsync(() =>
+            {
+                if (!act()) return false;
+                relay = Manager.WantsBrowser(client);
+                return true;
+            });
+            if (!done) return BridgeProtocol.Error("app");
             if (saved) await Manager.WhenSaved.ConfigureAwait(false);
-            return ok;
+            return BridgeProtocol.Ok(accepted, relay);
         }
         catch (Exception ex)
         {

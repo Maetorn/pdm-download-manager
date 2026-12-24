@@ -90,6 +90,9 @@ public sealed class AppSettings
     /// <summary>Usernames/passwords for sites that ask for one (HTTP Basic/Digest).</summary>
     public List<PDM.Core.Engine.SiteLogin> Logins { get; set; } = new();
 
+    /// <summary>When downloads go through the browser, with its VPN.</summary>
+    public PDM.Core.Relay.BrowserRoute BrowserRoute { get; set; } = PDM.Core.Relay.BrowserRoute.Auto;
+
     // ---- Browser ----
     /// <summary>Show the "download info" dialog for downloads handed over by the browser.</summary>
     public bool ShowDialogForBrowserDownloads { get; set; } = true;

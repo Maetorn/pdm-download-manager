@@ -1,5 +1,6 @@
 using System.Text.Json;
 using PDM.Core.Engine;
+using PDM.Core.Relay;
 using PDM.Core.Security;
 
 namespace PDM.Core.Ipc;
@@ -14,17 +15,20 @@ public static class ExtensionInfo
 }
 
 public abstract record BridgeMessage;
-public sealed record PingMessage : BridgeMessage;
+/// <param name="Client">The browser that asks (see <see cref="RelayHub.IsValidClient"/>), when it can fetch for PDM.</param>
+public sealed record PingMessage(string? Client = null) : BridgeMessage;
 public sealed record ShowMessage : BridgeMessage;
 /// <summary>The extension saw that PDM carries a newer version of it (Firefox: installed from the signed .xpi).</summary>
 public sealed record UpdateExtensionMessage(bool Firefox) : BridgeMessage;
+/// <summary>The connection this message came over is from now on for fetching through the browser (<see cref="RelaySession"/>).</summary>
+public sealed record RelayMessage(string Client) : BridgeMessage;
 public sealed record ArgsMessage(string[] Args) : BridgeMessage;
 public sealed record DownloadMessage(List<AddRequest> Items, bool Interactive, string Source) : BridgeMessage;
 /// <summary>Clicked: the file of the very video whose button was pressed.</summary>
 public sealed record MediaLink(string Url, string? Mime, long Size, string? Label, bool Clicked = false);
 /// <summary>PageUrl is the page (or embedded player frame) to give yt-dlp; Referrer is the top page when they differ.
 /// FromFeed: the video was one of many on the page, so <paramref name="Media"/> holds other videos' streams too.</summary>
-public sealed record VideoMessage(string PageUrl, string? Title, List<MediaLink> Media, string? UserAgent, List<CookieData>? Cookies, string? Referrer = null, bool FromFeed = false) : BridgeMessage;
+public sealed record VideoMessage(string PageUrl, string? Title, List<MediaLink> Media, string? UserAgent, List<CookieData>? Cookies, string? Referrer = null, bool FromFeed = false, string? BrowserId = null) : BridgeMessage;
 
 public sealed class BridgeException(string code) : Exception(code)
 {
@@ -78,15 +82,18 @@ public static class BridgeProtocol
         switch (type)
         {
             case "ping":
-                return new PingMessage();
+                return new PingMessage(Client(m));
             case "updateExtension":
                 return new UpdateExtensionMessage(origin == ExtensionInfo.FirefoxId);
             case "show":
                 return new ShowMessage();
+            case "relay":
+                return new RelayMessage(Client(m) ?? throw new BridgeException("client"));
             case "download":
             {
                 if (!m.TryGetProperty("items", out var arr) || arr.ValueKind != JsonValueKind.Array) throw new BridgeException("items");
                 var ua = Str(m, "userAgent", 1024);
+                var client = Client(m);
                 var list = new List<AddRequest>();
                 foreach (var e in arr.EnumerateArray().Take(MaxItems))
                 {
@@ -103,6 +110,7 @@ public static class BridgeProtocol
                         ContentType = Str(e, "mime", 200),
                         UserAgent = Str(e, "userAgent", 1024) ?? ua,
                         Cookies = ParseCookies(e),
+                        BrowserId = client,
                     });
                 }
                 if (list.Count == 0) throw new BridgeException("no-valid-items");
@@ -123,12 +131,14 @@ public static class BridgeProtocol
                         media.Add(new MediaLink(url!, Str(e, "mime", 200), Long(e, "size"), Str(e, "label", 200), True(e, "clicked")));
                     }
                 }
-                return new VideoMessage(page!, Str(m, "title", 500), media, Str(m, "userAgent", 1024), ParseCookies(m), HttpOrNull(Str(m, "referrer")), True(m, "feed"));
+                return new VideoMessage(page!, Str(m, "title", 500), media, Str(m, "userAgent", 1024), ParseCookies(m), HttpOrNull(Str(m, "referrer")), True(m, "feed"), Client(m));
             }
             default:
                 throw new BridgeException("type");
         }
     }
+
+    private static string? Client(JsonElement m) => Str(m, "client", 64) is { } id && RelayHub.IsValidClient(id) ? id : null;
 
     private static List<CookieData>? ParseCookies(JsonElement e)
     {
@@ -173,9 +183,11 @@ public static class BridgeProtocol
     /// <summary>Version of the extension files PDM has put on disk; the extension reloads itself when it is older.</summary>
     public static string? ExtensionVersion { get; set; }
 
-    public static byte[] Ok(int accepted = 0)
+    /// <param name="relay">PDM may need this browser to fetch something: the extension should open the connection for it.</param>
+    public static byte[] Ok(int accepted = 0, bool relay = false)
     {
         var d = new Dictionary<string, object> { ["ok"] = true, ["accepted"] = accepted, ["version"] = AppPaths.Version };
+        if (relay) d["relay"] = true;
         if (ExtensionVersion is { } ev) d["extVersion"] = ev;
         return JsonSerializer.SerializeToUtf8Bytes(d);
     }

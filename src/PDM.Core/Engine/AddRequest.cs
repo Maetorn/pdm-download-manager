@@ -12,6 +12,10 @@ public sealed class AddRequest
     public string? PageUrl { get; set; }
     public string? UserAgent { get; set; }
     public List<CookieData>? Cookies { get; set; }
+    /// <summary>The browser that handed this over (<see cref="Relay.RelayHub.IsValidClient"/>); null = none, or one that cannot fetch for PDM.</summary>
+    public string? BrowserId { get; set; }
+    /// <summary>PDM already found out that only the browser can reach the site.</summary>
+    public bool ViaBrowser { get; set; }
     public int? Connections { get; set; }
     /// <summary>true = start immediately; false = add paused to the queue ("download later").</summary>
     public bool StartNow { get; set; } = true;
