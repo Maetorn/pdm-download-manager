@@ -116,7 +116,7 @@ internal static class Program
         await RunAsync("yt-dlp cookies: YouTube without cookies first; login sites with them; the other choice on failure", TestYtDlpCookieChoice);
         await RunAsync("Video: no useless second run, HLS pieces in parallel, the stream the browser found when a page fails", TestVideoRecovery);
         await RunAsync("Tool job: no child processes, limit reads back, closing it ends the tool", TestToolJob);
-        await RunAsync("Gentle mode: lower priority without a memory cap, download not slowed down", TestGentleMode);
+        await RunAsync("Gentle mode: lower priority without a memory cap", TestGentleMode);
         await RunAsync("IPC: named pipe round trip (current-user only)", TestPipe);
         if (hostExe != null && File.Exists(hostExe))
         {
