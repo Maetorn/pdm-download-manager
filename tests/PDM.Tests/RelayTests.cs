@@ -18,14 +18,14 @@ internal static partial class Program
     /// <summary>Runs a test without the system's proxy (which would answer for names that do not exist) and with short waits.</summary>
     private static Func<Task> Relayed(Func<Task> test) => async () =>
     {
-        var (patience, shortPatience) = (RelayRoute.Patience, RelayRoute.ShortPatience);
+        var (patience, shortPatience, probeLimit) = (RelayRoute.Patience, RelayRoute.ShortPatience, HttpDownloader.ProbeLimit);
         NetConfig.Configure(new AppSettings { ProxyMode = ProxyMode.None });
         (RelayRoute.Patience, RelayRoute.ShortPatience) = (TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(300));
         try { await test(); }
         finally
         {
             NetConfig.Configure(new AppSettings());
-            (RelayRoute.Patience, RelayRoute.ShortPatience) = (patience, shortPatience);
+            (RelayRoute.Patience, RelayRoute.ShortPatience, HttpDownloader.ProbeLimit) = (patience, shortPatience, probeLimit);
         }
     };
 
@@ -284,6 +284,16 @@ internal static partial class Program
         Assert(Wants(), "one window is still open");
         Ui(() => { second.Dispose(); return 0; });
         Assert(!Wants(), "both closed");
+        // So does a look-up that waits for any browser, until it ends.
+        using (var stop = new CancellationTokenSource())
+        {
+            var way = Ui(() => mgr.RouteFor(null, browserOnly: true))!;
+            var lookup = HttpDownloader.ProbeAsync(new DownloadJob { Url = new Uri($"{_srv.Base}/file/5000"), Route = way }, stop.Token);
+            Assert(await Until(() => way.IsWaiting) && Wants() && Wants("edge-0123456789abcdef"), "a window waits for a browser");
+            stop.Cancel();
+            try { await lookup.WaitAsync(Soon); } catch (OperationCanceledException) { }
+            Assert(!Wants(), "no longer");
+        }
 
         // The setting.
         var waiting = Add("http://blocked.test/file/300000", start: false);
@@ -334,9 +344,18 @@ internal static partial class Program
         Ui(() => mgr.SetBrowserOnly(item, true));
         Assert(await Until(() => opera.Requests.Count > 0 && item is { ViaBrowser: true, ActiveConnections: > 0 }), "through the browser");
         Assert(item.DownloadedBytes > size / 8, "with what was there");
+        Assert(item is { ByBrowser: true, BrowserId: FakeBrowser.Opera }, "the list can say so, and which browser it is");
         Assert(await Until(() => item.DownloadedBytes > size / 3, 20), "goes on");
+        // Chosen again: nothing to change, nothing starts again.
+        var disturbed = false;
+        void Watch(object? _, System.ComponentModel.PropertyChangedEventArgs e) => disturbed |= e.PropertyName is nameof(DownloadItem.Status) or nameof(DownloadItem.ByBrowser);
+        item.PropertyChanged += Watch;
+        Ui(() => mgr.SetBrowserOnly(item, true));
+        await Task.Delay(250);
+        item.PropertyChanged -= Watch;
+        Assert(!disturbed && item is { Status: DownloadStatus.Downloading, ByBrowser: true }, "goes on undisturbed: " + item.Status);
         Ui(() => mgr.SetBrowserOnly(item, false));
-        Assert(await Until(() => item is { ViaBrowser: false, ActiveConnections: > 0 }), "PDM's own connection again");
+        Assert(await Until(() => item is { ViaBrowser: false, ByBrowser: false, ActiveConnections: > 0 }), "PDM's own connection again");
         var asked = opera.Requests.Count;
         Assert(await Reaches(item, DownloadStatus.Completed), "completed: " + item.Error);
         Assert(opera.Requests.Count <= asked + 1 && !item.ViaBrowser, "the browser had nothing more to do");
@@ -352,13 +371,20 @@ internal static partial class Program
         Eq(DownloadStatus.Paused, item.Status, "still paused");
         Ui(() => { mgr.SetBrowserOnly(item, false); mgr.Remove(item, deleteFile: true); });
 
-        // Finished, but what came was not right: once more, through the browser.
+        // Finished, but what came was not right: the choice alone starts nothing, "Restart" then follows it.
         item = Add("/file/70000?mode=vpnpage");
         Assert(await Reaches(item, DownloadStatus.Completed) && item.TotalBytes == 9, "a web page, and nothing says that it is wrong");
         Ui(() => mgr.SetBrowserOnly(item, true));
+        await Task.Delay(200);
+        Eq(DownloadStatus.Completed, item.Status, "a finished file stays as it is");
+        Ui(() => mgr.Restart(item));
         Assert(await Until(() => item is { Status: DownloadStatus.Completed, TotalBytes: 70000 }, 20), "the file: " + item.Status + " " + item.Error);
-        Ui(() => mgr.SetBrowserOnly(item, false));
-        Eq(DownloadStatus.Completed, item.Status, "nothing more to do");
+        Assert(!item.ByBrowser, "the browser has done its part");
+
+        // Chosen in the window for a new download.
+        opera.Requests.Clear();
+        Ui(() => item = mgr.Add(new AddRequest { Url = _srv.Base + "/file/70004", BrowserOnly = true }));
+        Assert(await Reaches(item, DownloadStatus.Completed) && opera.Requests.Count > 0 && item is { BrowserOnly: true, ViaBrowser: true }, "through the browser although PDM could: " + item.Error);
 
         // Failed: tries again at once. Refused for the browser, too: says so.
         item = Add("/file/1000?mode=forbidden");
@@ -372,7 +398,7 @@ internal static partial class Program
         Assert(await Until(() => mgr.Browsers.IsEmpty), "closed");
         var before = Add("/file/70001?mode=slow");
         Assert(await Reaches(before, DownloadStatus.Completed), "others do not need it");
-        Ui(() => mgr.SetBrowserOnly(before, true));
+        Ui(() => { mgr.SetBrowserOnly(before, true); mgr.Restart(before); });
         Assert(await Until(() => before.StatusDetail == "browser"), "waits: " + before.Status);
         // … until the user takes the choice back.
         Ui(() => mgr.SetBrowserOnly(before, false));
@@ -397,11 +423,15 @@ internal static partial class Program
         var hub = new RelayHub();
         var notes = new System.Collections.Concurrent.ConcurrentQueue<bool>();
         var route = new RelayRoute(hub, null, always: true) { WaitingChanged = notes.Enqueue };
+        var (patience, limit) = (RelayRoute.Patience, HttpDownloader.ProbeLimit);
+        (RelayRoute.Patience, HttpDownloader.ProbeLimit) = (Soon, TimeSpan.FromSeconds(1.5));
         var check = HttpDownloader.ProbeAsync(new DownloadJob { Url = new Uri($"{_srv.Base}/file/5000"), Route = route }, default);
         Assert(await Until(() => notes.Count == 1 && route.IsWaiting), "waits for the browser");
+        await Task.Delay(1800);
         using (var opera = FakeBrowser.Connect(hub, _srv))
         {
             Eq(5000L, (await check.WaitAsync(Soon)).TotalBytes, "size");
+            (RelayRoute.Patience, HttpDownloader.ProbeLimit) = (patience, limit);
             Eq("True,False", string.Join(",", notes), "waiting, no longer waiting");
             Eq(FakeBrowser.Opera, route.Client, "whichever came");
             var page = await HttpDownloader.ProbeAsync(new DownloadJob { Url = new Uri($"{_srv.Base}/file/5000?mode=vpnpage") }, default);
@@ -418,6 +448,9 @@ internal static partial class Program
             found = await grabber.RunAsync(Site(new RelayRoute(hub, null, always: true)), default);
             Assert(found.Count is > 0 and < 4, $"{found.Count} files of the first page");
         }
+        // PDM needed the browser before, and it is not there now: that is what the window has to say, not that the site is slow.
+        try { await HttpDownloader.ProbeAsync(new DownloadJob { Url = new Uri("http://blocked.test/file/5000"), Route = new RelayRoute(hub, FakeBrowser.Opera, neededBefore: true) }, default); Assert(false, "no browser, no answer"); }
+        catch (BrowserGoneException) { }
         try { await new SiteGrabber().RunAsync(new() { StartUrl = _srv.Base + "/site/index.html", Route = new RelayRoute(hub, null, always: true) }, default); Assert(false, "\"always\": never without the browser"); }
         catch (BrowserGoneException) { }
     }

@@ -106,6 +106,7 @@ public static partial class Loc
         ["StMerge"] = ("Birleştiriliyor…", "Merging…"),
         ["StConvert"] = ("Dönüştürülüyor…", "Converting…"),
         ["StChanged"] = ("Sunucudaki dosya değişmiş, baştan", "File changed on server, restarting"),
+        ["StBrowser"] = ("Tarayıcı bekleniyor…", "Waiting for the browser…"),
 
         // errors
         ["ErrHttp"] = ("Sunucu hatası {0}", "Server error {0}"),
@@ -116,6 +117,8 @@ public static partial class Loc
         ["ErrChanged"] = ("Sunucudaki dosya değişti; ilerleme sıfırlandı", "File changed on the server; progress was reset"),
         ["ErrNoRange"] = ("Sunucu parçalı indirmeyi bıraktı; baştan indirilecek", "Server stopped supporting ranges; will restart"),
         ["ErrNetwork"] = ("Siteye ulaşılamadı veya bağlantı koptu", "The site could not be reached or the connection was lost"),
+        ["ErrBrowser"] = ("Bu indirme tarayıcı üzerinden yapılıyor ama tarayıcı bağlı değil. Tarayıcıyı açın veya içindeki PDM simgesine tıklayın; indirme kendiliğinden sürer.", "This download goes through the browser, but the browser is not connected. Open it or click the PDM icon in it; the download then continues by itself."),
+        ["ErrPage"] = ("Site dosya yerine bir web sayfası gönderdi. Bağlantının süresi dolmuş olabilir — Adresi Yenile'yi deneyin.", "The site sent a web page instead of the file. The link may have expired — try Refresh Address."),
         ["ErrHttp429"] = ("Site çok fazla istek aldığını söylüyor (429); daha sonra yeniden deneyin", "The site says it received too many requests (429); try again later"),
         ["ErrVideoGeo"] = ("Bu video bulunduğunuz ülkede gösterilmiyor", "This video is not shown in your country"),
         ["ErrVideoLogin"] = ("Site oturum açmanızı istiyor: tarayıcıda giriş yapıp videoyu oradan yeniden gönderin", "The site wants you to sign in: sign in with your browser and send the video from there again"),
@@ -154,6 +157,10 @@ public static partial class Loc
         ["ShowCompleteDialog"] = ("İndirme bitince \"İndirme tamamlandı\" penceresini göster", "Show the \"Download complete\" window when a download finishes"),
         ["SpeedLimitToggle"] = ("Hız Sınırı", "Speed Limit"),
         ["ItemSpeedLimit"] = ("Hız sınırı…", "Speed limit…"),
+        ["ThroughBrowser"] = ("Tarayıcı üzerinden indir", "Download through the browser"),
+        ["ThroughBrowserTip"] = ("Dosyayı PDM için tarayıcı alır; tarayıcıda açık olan VPN veya proxy kullanılır. Tarayıcı açık kalmalıdır.", "The browser fetches the file for PDM, with the VPN or proxy that is switched on in it. It has to stay open."),
+        ["Via"] = ("{0} üzerinden", "via {0}"),
+        ["TheBrowser"] = ("tarayıcı", "the browser"),
         ["LimitThisDownload"] = ("Bu indirmeyi sınırla", "Limit this download"),
         ["ItemSpeedLimitPrompt"] = ("Bu indirme için hız sınırı (KB/s, 0 = sınırsız). Genel sınır da geçerlidir.", "Speed limit for this download (KB/s, 0 = none). The global limit still applies."),
         ["AutoRetryAt"] = ("{0}'da yeniden denenecek", "retrying at {0}"),
@@ -312,6 +319,10 @@ public static partial class Loc
         ["CheckingLinks"] = ("Denetleniyor: {0}/{1}…", "Checking: {0}/{1}…"),
         ["LinksChecked"] = ("Çalışan: {0} · Hatalı: {1} · Toplam boyut: {2}", "Working: {0} · Failed: {1} · Total size: {2}"),
         ["ProbeTimeout"] = ("zaman aşımı", "timeout"),
+        ["BrowserWaitHint"] = ("PDM tarayıcıyı bekliyor. Tarayıcı açıksa içindeki PDM simgesine bir kez tıklayın.", "PDM is waiting for the browser. If it is open, click the PDM icon in it once."),
+        ["NoBrowser"] = ("Tarayıcı bağlı değil. Tarayıcıyı açın veya içindeki PDM simgesine bir kez tıklayın, sonra yeniden deneyin.", "The browser is not connected. Open it or click the PDM icon in it once, then try again."),
+        ["PageInstead"] = ("Site dosya yerine bir web sayfası gönderiyor. Bağlantının süresi dolmuş olabilir veya site oturum açmanızı istiyordur.", "The site sends a web page instead of the file. The link may have expired, or the site wants you to sign in."),
+        ["WebPage"] = ("web sayfası", "web page"),
         ["Unreachable"] = ("ulaşılamadı", "unreachable"),
         ["CategoryFolderHint"] = ("Her dosya türüne göre alt klasöre kaydedilir (Video, Music, Compressed, Documents, Programs).", "Each file goes to the subfolder of its type (Video, Music, Compressed, Documents, Programs)."),
         ["ErrHttp401"] = ("Site kullanıcı adı ve şifre istiyor (Ayarlar → Site girişleri).", "The site asks for a username and password (Settings → Site logins)."),
@@ -333,6 +344,15 @@ public static partial class Loc
         ["ProxyCustom"] = ("Bu proxy'yi kullan", "Use this proxy"),
         ["ProxyAddress"] = ("Adres", "Address"),
         ["ProxyHint"] = ("Örnek: 127.0.0.1:8080 (HTTP) veya socks5://127.0.0.1:1080. Tüm indirmeler, video araçları ve güncellemeler bu yoldan gider.", "Example: 127.0.0.1:8080 (HTTP) or socks5://127.0.0.1:1080. All downloads, the video tools and updates go this way."),
+        ["RouteTitle"] = ("Tarayıcı üzerinden indirme", "Downloads through the browser"),
+        ["RouteUse"] = ("Tarayıcıyı kullan", "Use the browser"),
+        ["RouteAuto"] = ("Otomatik", "Automatic"),
+        ["RouteAlways"] = ("Her zaman", "Always"),
+        ["RouteNever"] = ("Hiçbir zaman", "Never"),
+        ["RouteHint"] = ("PDM, dosya ve videoları açık tarayıcıya aldırabilir; tarayıcıda açık olan VPN veya proxy kullanılır. Bunun için Opera, Chrome, Edge, Brave veya Vivaldi'de PDM eklentisi gerekir; Firefox'ta ve gizli pencerelerde çalışmaz.", "PDM can have files and videos fetched by the open browser, with the VPN or proxy that is switched on in it. This needs PDM's extension in Opera, Chrome, Edge, Brave or Vivaldi; it does not work with Firefox or private windows."),
+        ["RouteAutoHint"] = ("Yalnızca PDM bir şeyi kendisi alamadığında kullanılır; örneğin site engelliyse veya ülkenizde açılmıyorsa.", "Only when PDM cannot get something itself, for example because a site is blocked or not available in your country."),
+        ["RouteAlwaysHint"] = ("PDM sitelere kendisi bağlanmaz, yalnızca tarayıcı bağlanır (PDM'in ve video araçlarının güncellemeleri hariç). Tarayıcı kapalıyken indirmeler bekler. Bunu kaydettikten sonra bağlanması için tarayıcıdaki PDM simgesine bir kez tıklayın.", "PDM does not connect to sites itself, only the browser does (except for updates of PDM and its video tools). Downloads wait while the browser is closed. After saving this, click the PDM icon in the browser once so that it connects."),
+        ["RouteNeverHint"] = ("PDM yalnızca kendi bağlantısını kullanır.", "PDM only uses its own connection."),
         ["Grabber"] = ("Site tarayıcı…", "Site grabber…"),
         ["GrabStart"] = ("Başlangıç sayfası", "Start page"),
         ["GrabDepth"] = ("Derinlik", "Depth"),
@@ -429,8 +449,8 @@ public static partial class Loc
         ["ScanFiles"] = ("Biten dosyaları Windows'a teslim et (\"internetten indirildi\" işareti + antivirüs taraması)",
                          "Hand finished files to Windows (\"downloaded from the internet\" mark + antivirus scan)"),
         ["WarnExe"] = ("Program dosyalarını açmadan önce uyar", "Warn before opening program files"),
-        ["SecurityInfo"] = ("• PDM hiçbir ağ portu açmaz. Tarayıcı eklentisi yalnızca bu kullanıcıya açık yerel bir kanaldan (named pipe) bağlanır; yalnızca PDM eklentisinin kimliği kabul edilir.\n• Yalnızca http/https bağlantıları indirilir; sertifika doğrulaması kapatılamaz.\n• Dosya adları temizlenir (klasör dışına yazma, gizli Unicode hileleri, ayrılmış adlar engellenir).\n• İndirilen dosyalar asla otomatik çalıştırılmaz.\n• Çerezler Windows DPAPI ile şifrelenir ve indirme bitince silinir; günlüklere adres sorguları, çerezler ve başlıklar yazılmaz.",
-                             "• PDM opens no network ports. The browser extension connects through a local channel (named pipe) open only to this user; only the PDM extension ID is accepted.\n• Only http/https links are downloaded; certificate checks cannot be turned off.\n• File names are cleaned (writing outside the folder, hidden Unicode tricks and reserved names are blocked).\n• Downloaded files are never run automatically.\n• Cookies are encrypted with Windows DPAPI and deleted when the download finishes; logs never contain query strings, cookies or headers."),
+        ["SecurityInfo"] = ("• PDM ağa hiçbir port açmaz. Tarayıcı eklentisi yalnızca bu kullanıcıya açık yerel bir kanaldan (named pipe) bağlanır; yalnızca PDM eklentisinin kimliği kabul edilir. Bir video tarayıcı üzerinden alınırken video araçları, yalnızca bu bilgisayardan ulaşılabilen ve rastgele bir şifreyle korunan bir port kullanır.\n• Yalnızca http/https bağlantıları indirilir; sertifika doğrulaması kapatılamaz.\n• Dosya adları temizlenir (klasör dışına yazma, gizli Unicode hileleri, ayrılmış adlar engellenir).\n• İndirilen dosyalar asla otomatik çalıştırılmaz.\n• Çerezler Windows DPAPI ile şifrelenir ve indirme bitince silinir; günlüklere adres sorguları, çerezler ve başlıklar yazılmaz.",
+                             "• PDM opens no port to the network. The browser extension connects through a local channel (named pipe) open only to this user; only the PDM extension ID is accepted. While a video is fetched through the browser, its video tools use a port that only this PC can reach, protected by a random password.\n• Only http/https links are downloaded; certificate checks cannot be turned off.\n• File names are cleaned (writing outside the folder, hidden Unicode tricks and reserved names are blocked).\n• Downloaded files are never run automatically.\n• Cookies are encrypted with Windows DPAPI and deleted when the download finishes; logs never contain query strings, cookies or headers."),
         ["VideoTools"] = ("Video araçları", "Video tools"),
         ["Installed"] = ("Kurulu", "Installed"),
         ["NotInstalled"] = ("Kurulu değil", "Not installed"),
@@ -489,6 +509,31 @@ public static partial class Loc
 
     public static string QueueName(Core.Models.QueueInfo q) => q.Id == Core.Models.QueueInfo.MainId || q.Name.Length == 0 ? T("MainQueue") : q.Name;
 
+    /// <summary>"via Opera": the browser that fetches something for PDM.</summary>
+    public static string Via(string? browserId) => F("Via", Core.Relay.RelayHub.NameOf(browserId) ?? T("TheBrowser"));
+
+    /// <summary>What a download is doing: short for the list, or in full.</summary>
+    public static string StatusText(Core.Models.DownloadItem i, bool full = false)
+    {
+        if (i.Status == Core.Models.DownloadStatus.Error)
+            return ErrorText(i.Error) + (i.RetryAt is { } at ? " · " + F("AutoRetryAt", at.ToString("HH:mm:ss", CultureInfo.CurrentCulture)) : "");
+        var status = StatusText(i.Status);
+        if (i.Status is not (Core.Models.DownloadStatus.Downloading or Core.Models.DownloadStatus.Connecting)) return status;
+        switch (i.StatusDetail)
+        {
+            case "browser": return T("StBrowser");
+            case "retry": return T("StRetry");
+            case "changed": return T("StChanged");
+            case "merge": return T("StMerge");
+            case "convert": return T("StConvert");
+        }
+        var via = i.ByBrowser ? Via(i.BrowserId) : null;
+        var n = i.Status == Core.Models.DownloadStatus.Downloading ? i.ActiveConnections : 0;
+        if (full) return status + (n > 0 ? $" ({F("ActiveConnections", n)})" : "") + (via != null ? " · " + via : "");
+        if (via != null && n > 0) status = char.ToUpper(via[0], CultureInfo.CurrentCulture) + via[1..];
+        return n > 0 ? $"{status} ({n})" : status;
+    }
+
     public static string StatusText(Core.Models.DownloadStatus s) => s switch
     {
         Core.Models.DownloadStatus.Queued => T("StQueued"),
@@ -524,6 +569,8 @@ public static partial class Loc
             "changed" => T("ErrChanged"),
             "norange" => T("ErrNoRange"),
             "network" => T("ErrNetwork"),
+            "browser" => T("ErrBrowser"),
+            "page" => T("ErrPage"),
             "fs" => T("ErrFs"),
             "blocked" => T("ErrBlocked"),
             "hash" => T("ErrHash"),

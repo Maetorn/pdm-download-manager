@@ -14,6 +14,7 @@ using System.Windows.Threading;
 using PDM.Core.Engine;
 using PDM.Core.Ipc;
 using PDM.Core.Models;
+using PDM.Core.Relay;
 using PDM.Core.Security;
 
 namespace PDM;
@@ -240,16 +241,23 @@ internal sealed partial class MainWindow : PdmWindow
 
         g.Columns.Add(TextColumn(Loc.T("ColSize"), 80, nameof(DownloadItem.TotalBytes), v => v is long l ? Ui.Size(l) : ""));
 
-        var statusBinding = new MultiBinding { Converter = new FuncMultiConverter(StatusText) };
-        statusBinding.Bindings.Add(new Binding(nameof(DownloadItem.Status)));
-        statusBinding.Bindings.Add(new Binding(nameof(DownloadItem.Error)));
-        statusBinding.Bindings.Add(new Binding(nameof(DownloadItem.StatusDetail)));
-        statusBinding.Bindings.Add(new Binding(nameof(DownloadItem.ActiveConnections)));
-        statusBinding.Bindings.Add(new Binding(nameof(DownloadItem.RetryAt)));
+        // The item itself, and what makes its text change.
+        var statusBinding = new MultiBinding { Converter = new FuncMultiConverter(v => v[0] is DownloadItem i ? Loc.StatusText(i) : "") };
+        statusBinding.Bindings.Add(new Binding());
+        foreach (var part in new[] { nameof(DownloadItem.Status), nameof(DownloadItem.Error), nameof(DownloadItem.StatusDetail), nameof(DownloadItem.ActiveConnections), nameof(DownloadItem.RetryAt), nameof(DownloadItem.ByBrowser) })
+            statusBinding.Bindings.Add(new Binding(part));
         var statusCol = new DataGridTextColumn { Header = Loc.T("ColStatus"), Width = HeaderFit(Loc.T("ColStatus"), 150), Binding = statusBinding, SortMemberPath = nameof(DownloadItem.Status) };
         var st = new Style(typeof(TextBlock));
         st.Setters.Add(new Setter(TextBlock.VerticalAlignmentProperty, VerticalAlignment.Center));
         st.Setters.Add(new Setter(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis));
+        // The whole text (reasons for errors are long), made only when it is asked for.
+        st.Setters.Add(new Setter(ToolTipProperty, " "));
+        st.Setters.Add(new EventSetter(ToolTipOpeningEvent, new ToolTipEventHandler((s, e) =>
+        {
+            if (s is not TextBlock { DataContext: DownloadItem i } cell) return;
+            cell.ToolTip = Ui.Tip(Loc.StatusText(i, full: true));
+            e.Handled = i.Status is not (DownloadStatus.Error or DownloadStatus.Connecting or DownloadStatus.Downloading); // nothing to add
+        })));
         var errTrigger = new DataTrigger { Binding = new Binding(nameof(DownloadItem.Status)), Value = DownloadStatus.Error };
         errTrigger.Setters.Add(new Setter(TextBlock.ForegroundProperty, new DynamicResourceExtension(Theme.Bad)));
         st.Triggers.Add(errTrigger);
@@ -318,29 +326,6 @@ internal sealed partial class MainWindow : PdmWindow
         return Math.Max(width, Math.Ceiling(text.WidthIncludingTrailingWhitespace) + 22);
     }
 
-    private static object StatusText(object?[] v)
-    {
-        if (v.Length < 4 || v[0] is not DownloadStatus s) return "";
-        var error = v[1] as string;
-        var detail = v[2] as string;
-        if (s == DownloadStatus.Error)
-            return v.Length > 4 && v[4] is DateTime retry ? Loc.ErrorText(error) + " · " + Loc.F("AutoRetryAt", retry.ToString("HH:mm:ss", CultureInfo.CurrentCulture)) : Loc.ErrorText(error);
-        if (s is DownloadStatus.Downloading or DownloadStatus.Connecting)
-        {
-            var d = detail switch
-            {
-                "retry" => Loc.T("StRetry"),
-                "changed" => Loc.T("StChanged"),
-                "merge" => Loc.T("StMerge"),
-                "convert" => Loc.T("StConvert"),
-                _ => null,
-            };
-            if (d != null) return d;
-            if (s == DownloadStatus.Downloading && v[3] is int c && c > 0) return $"{Loc.T("StDownloading")} ({c})";
-        }
-        return Loc.StatusText(s);
-    }
-
     private ContextMenu BuildContextMenu()
     {
         var cm = new ContextMenu();
@@ -361,6 +346,13 @@ internal sealed partial class MainWindow : PdmWindow
         Item("RefreshUrl", RefreshSelectedUrl);
         Item("CopyUrl", CopyUrl);
         Item("ItemSpeedLimit", SetItemSpeedLimit);
+        static bool ThroughBrowser(DownloadItem i) => i.BrowserOnly || i.ViaBrowser;
+        var browser = Item("ThroughBrowser", () =>
+        {
+            var on = !Selected().All(ThroughBrowser);
+            ForSelected(i => _m.SetBrowserOnly(i, on));
+        });
+        browser.ToolTip = Ui.Tip(Loc.T("ThroughBrowserTip"));
         cm.Items.Add(new System.Windows.Controls.Separator());
         var addQ = Item("AddToQueue", () => { });
         var remQ = Item("RemoveFromQueue", () => { _m.SetQueue(Selected(), null); _view.Refresh(); });
@@ -392,6 +384,9 @@ internal sealed partial class MainWindow : PdmWindow
                 mi.Click += (_, _) => { _m.SetQueue(Selected(), id); _view.Refresh(); };
                 addQ.Items.Add(mi);
             }
+            // Only when it is not the setting that decides.
+            browser.Visibility = _app.Settings.BrowserRoute == BrowserRoute.Auto ? Visibility.Visible : Visibility.Collapsed;
+            browser.IsChecked = sel.Count > 0 && sel.All(ThroughBrowser);
             addQ.Visibility = sel.Any(i => i.Status != DownloadStatus.Completed) ? Visibility.Visible : Visibility.Collapsed;
             remQ.Visibility = sel.Any(i => i.InQueue) ? Visibility.Visible : Visibility.Collapsed;
             extract.Visibility = sel.Any(IsExtractable) ? Visibility.Visible : Visibility.Collapsed;

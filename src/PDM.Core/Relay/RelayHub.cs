@@ -7,7 +7,7 @@ public enum BrowserRoute
 {
     /// <summary>Only when PDM's own connection cannot get the file.</summary>
     Auto,
-    /// <summary>Always, and not at all without it: the sites never see this PC's own address.</summary>
+    /// <summary>Always, and not at all without it: PDM never connects to a site itself.</summary>
     Always,
     Never,
 }
@@ -17,6 +17,7 @@ public sealed class RelayHub
 {
     private readonly object _lock = new();
     private readonly List<RelaySession> _sessions = [];
+    private readonly List<string?> _awaited = [];
     private TaskCompletionSource _change = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>This browser has connected. Raised on a pipe thread.</summary>
@@ -87,19 +88,30 @@ public sealed class RelayHub
     public async Task<RelaySession?> WaitAsync(string? client, TimeSpan limit, CancellationToken ct)
     {
         var until = Environment.TickCount64 + (long)limit.TotalMilliseconds;
-        while (true)
+        lock (_lock) _awaited.Add(client);
+        try
         {
-            Task change;
-            lock (_lock) change = _change.Task;
-            if (Find(client) is { } session) return session;
-            var left = until - Environment.TickCount64;
-            if (left <= 0)
+            while (true)
             {
-                lock (_lock) return _sessions.LastOrDefault(s => s.IsOpen && CanServe(s.Client, client));
+                Task change;
+                lock (_lock) change = _change.Task;
+                if (Find(client) is { } session) return session;
+                var left = until - Environment.TickCount64;
+                if (left <= 0)
+                {
+                    lock (_lock) return _sessions.LastOrDefault(s => s.IsOpen && CanServe(s.Client, client));
+                }
+                await Task.WhenAny(change, Task.Delay((int)left, ct)).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
             }
-            await Task.WhenAny(change, Task.Delay((int)left, ct)).ConfigureAwait(false);
-            ct.ThrowIfCancellationRequested();
         }
+        finally { lock (_lock) _awaited.Remove(client); }
+    }
+
+    /// <summary>Something waits for this browser right now, or for any.</summary>
+    public bool IsAwaited(string client)
+    {
+        lock (_lock) return _awaited.Any(wanted => CanServe(client, wanted));
     }
 
     public bool IsEmpty { get { lock (_lock) return _sessions.Count == 0; } }

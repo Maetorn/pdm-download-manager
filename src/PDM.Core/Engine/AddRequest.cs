@@ -16,6 +16,8 @@ public sealed class AddRequest
     public string? BrowserId { get; set; }
     /// <summary>PDM already found out that only the browser can reach the site.</summary>
     public bool ViaBrowser { get; set; }
+    /// <summary>The user wants this one to go through the browser in any case.</summary>
+    public bool BrowserOnly { get; set; }
     public int? Connections { get; set; }
     /// <summary>true = start immediately; false = add paused to the queue ("download later").</summary>
     public bool StartNow { get; set; } = true;

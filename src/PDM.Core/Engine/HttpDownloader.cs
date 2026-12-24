@@ -314,12 +314,19 @@ public sealed class HttpDownloader
     /// </summary>
     public static async Task<ProbeInfo> ProbeAsync(DownloadJob job, CancellationToken ct)
     {
-        if (job.Route is { InUse: true } route) await route.WaitAsync(ct).ConfigureAwait(false);
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        limit.CancelAfter(TimeSpan.FromSeconds(job.Route is { MayTakeOver: true } ? 30 : 20));
+        void StartLimit() => limit.CancelAfter(job.Route is { MayTakeOver: true } ? ProbeLimit * 1.5 : ProbeLimit);
+        // Not for the time in which the browser is waited for.
+        var tell = job.Route?.WaitingChanged;
+        if (job.Route != null) job.Route.WaitingChanged = waiting =>
+        {
+            if (waiting) limit.CancelAfter(Timeout.InfiniteTimeSpan); else StartLimit();
+            tell?.Invoke(waiting);
+        };
         using var client = CreateClient(job.Cookies, job.Route, job.ExpectsFile);
         var d = new HttpDownloader(job, new EngineOptions()) { _client = client };
         using var req = d.BuildRequest(job.Url, 0, 0);
+        StartLimit();
         try
         {
             using var resp = await d.SendForHeadersAsync(req, limit.Token).ConfigureAwait(false);
@@ -327,7 +334,11 @@ public sealed class HttpDownloader
             return Describe(resp, job.Url);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new TimeoutException("no answer in time"); }
+        finally { if (job.Route != null) job.Route.WaitingChanged = tell; }
     }
+
+    /// <summary>How long a window waits for a site's answer.</summary>
+    public static TimeSpan ProbeLimit { get; set; } = TimeSpan.FromSeconds(20);
 
     internal static bool IsPage(string? type) =>
         type != null && (type.StartsWith("text/html", StringComparison.OrdinalIgnoreCase) || type.StartsWith("application/xhtml", StringComparison.OrdinalIgnoreCase));

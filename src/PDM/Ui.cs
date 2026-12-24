@@ -87,6 +87,18 @@ internal static class Ui
     public static CheckBox Check(string text, bool value) =>
         new() { Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap }, IsChecked = value, Margin = new Thickness(0, 4, 0, 4) };
 
+    /// <summary>A tooltip of whole sentences: wraps instead of running across the screen.</summary>
+    public static TextBlock Tip(string text) => new() { Text = text, TextWrapping = TextWrapping.Wrap, MaxWidth = 400 };
+
+    /// <summary>"Download through the browser", for windows with one link; null when the setting decides for every download.</summary>
+    public static CheckBox? ThroughBrowser(PDM.Core.Models.AppSettings settings, bool value)
+    {
+        if (settings.BrowserRoute != PDM.Core.Relay.BrowserRoute.Auto) return null;
+        var box = Check(Loc.T("ThroughBrowser"), value);
+        box.ToolTip = Tip(Loc.T("ThroughBrowserTip"));
+        return box;
+    }
+
     public static Border Card(UIElement child, Thickness? margin = null)
     {
         var b = new Border { Child = child, Padding = new Thickness(12), CornerRadius = new CornerRadius(6), BorderThickness = new Thickness(1), Margin = margin ?? new Thickness(0, 0, 0, 10) };

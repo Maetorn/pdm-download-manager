@@ -202,7 +202,8 @@ public sealed class DownloadManager : IDisposable
             PageUrl = req.PageUrl,
             UserAgent = req.UserAgent,
             BrowserId = req.BrowserId,
-            ViaBrowser = req.ViaBrowser,
+            ViaBrowser = req.ViaBrowser || req.BrowserOnly,
+            BrowserOnly = req.BrowserOnly,
             FileName = name ?? FileNames.Sanitize(FileNames.FromUrl(req.Url)),
             AutoName = name == null,
             Folder = string.IsNullOrWhiteSpace(req.Folder) ? "" : req.Folder!,
@@ -375,18 +376,18 @@ public sealed class DownloadManager : IDisposable
     public RelayRoute? RouteFor(string? browserId, bool neededBefore = false, bool browserOnly = false) =>
         Settings.BrowserRoute == BrowserRoute.Never ? null : new RelayRoute(Browsers, browserId, browserOnly || Settings.BrowserRoute == BrowserRoute.Always, neededBefore);
 
-    /// <summary>The user's choice for one download: only through the browser, or as the setting says. A finished or failed one
-    /// starts again, a running one goes on over the new way.</summary>
+    /// <summary>The user's choice for one download: only through the browser, or as the setting says. A running one goes on over
+    /// the new way, a failed one tries again; for the others it counts from their next start.</summary>
     public void SetBrowserOnly(DownloadItem item, bool on)
     {
         item.BrowserOnly = item.ViaBrowser = on;
         MarkDirty();
         if (_running.TryGetValue(item.Id, out var r))
         {
+            if (on && item.ByBrowser) return; // is on that way already
             r.Route = null; // what it has found out about the way no longer counts
             StartAgain(r);
         }
-        else if (on && item.Status == DownloadStatus.Completed) Restart(item);
         else if (item.Status == DownloadStatus.Error) Resume(item);
     }
 
@@ -435,7 +436,7 @@ public sealed class DownloadManager : IDisposable
     {
         // Always: it stays, so that links added in PDM find it, too.
         if (Settings.BrowserRoute != BrowserRoute.Auto) return Settings.BrowserRoute == BrowserRoute.Always;
-        if (_held.ContainsKey(browserId)) return true;
+        if (_held.ContainsKey(browserId) || Browsers.IsAwaited(browserId)) return true;
         foreach (var item in Items)
         {
             if (item.Status == DownloadStatus.Completed || !(_running.TryGetValue(item.Id, out var r) ? r.Route?.WantsBrowser == true : MayNeedBrowser(item))) continue;
@@ -461,7 +462,8 @@ public sealed class DownloadManager : IDisposable
     {
         if (run.Route is not { } route) return;
         run.Item.ViaBrowser = route.Needed;
-        run.Item.BrowserId = route.Client;
+        run.Item.BrowserId = route.Client; // before ByBrowser: the window then shows its name
+        run.Item.ByBrowser = route.InUse;
     }
 
     public void PauseAll()
@@ -875,6 +877,7 @@ public sealed class DownloadManager : IDisposable
         item.Eta = null;
         item.ActiveConnections = 0;
         item.StatusDetail = null;
+        item.ByBrowser = false;
         var queueId = item.QueueId;
 
         if (outcome.Completed)
