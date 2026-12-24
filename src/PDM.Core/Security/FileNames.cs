@@ -15,6 +15,9 @@ public static class FileNames
 
     public const int MaxLength = 180;
 
+    /// <summary>A page's or video's title as a file name: a slash in it is text ("AC/DC"), not a folder.</summary>
+    public static string FromTitle(string? title, string fallback) => Sanitize(title?.Replace('/', '_').Replace('\\', '_'), fallback);
+
     /// <summary>
     /// Removes path parts, characters Windows forbids, control and bidi-override characters (used to disguise
     /// "evil‮fdp.exe" as "evilexe.pdf"), reserved device names and trailing dots/spaces.

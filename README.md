@@ -108,9 +108,8 @@ Without a signature "Add to Firefox" opens `about:debugging`: use **Load Tempora
 - **Closed PDM stays closed:** after you close PDM yourself (tray → Exit), browser downloads stay in the browser and
   PDM is not started again for them. Things you ask for yourself (context menu, the video button, "Open PDM") still
   start it, and starting PDM again turns the capture back on.
-- **Keeps the PC responsive:** while downloads run, PDM works in Windows' background mode (low CPU, disk and memory
-  priority), so typing, browsing and games come first and downloads use what is left. Settings → General can turn it
-  off. While something downloads, the log (`%LOCALAPPDATA%\PDM\logs`) gets one "Load:" line every 30 s with PDM's CPU
+- **Keeps the PC responsive:** while downloads run, PDM works at low CPU, disk and memory priority, so typing, browsing
+  and games come first and downloads use what is left. Settings → General can turn it off. While something downloads, the log (`%LOCALAPPDATA%\PDM\logs`) gets one "Load:" line every 30 s with PDM's CPU
   share, memory and speed, to see whether PDM or something else (disk, antivirus, network) loads the PC.
 - **Speed limit:** the toolbar's Speed Limit button (and the tray item) opens a menu: no limit, 512 KB/s, 1, 2, 5,
   10 MB/s or a value of your own, with the current choice ticked. The button shows the value while a limit is on, and
@@ -120,6 +119,8 @@ Without a signature "Add to Firefox" opens `about:debugging`: use **Load Tempora
 - **Video:** hover a video for the "Download with PDM" button. For YouTube and similar sites install the video tools
   (yt-dlp + FFmpeg + Deno) once; PDM downloads them from their official GitHub releases and verifies them with SHA-256.
   Only for content you are allowed to download; DRM-protected content is not supported.
+  When a video cannot be downloaded, PDM says why (not shown in your country, sign in first, removed, no connection …).
+  If yt-dlp does not know a page, PDM takes the stream your browser has loaded there.
 - **Shortcuts:** Ctrl+N new download, Ctrl+V add links from the clipboard, Ctrl+F search, Enter open/details, Delete remove.
 - **Queues and scheduler:** "Download Later" puts downloads in a queue (right click → "Add to queue" to move them).
   The scheduler window creates queues and sets start/stop times, days, files at the same time and what to do at the end.

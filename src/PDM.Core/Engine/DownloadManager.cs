@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using PDM.Core.Models;
 using PDM.Core.Security;
@@ -32,7 +33,7 @@ public sealed class DownloadManager : IDisposable
     private readonly Dictionary<Guid, Running> _running = new();
     private readonly Timer _tickTimer;
     private readonly Timer _saveTimer;
-    private bool _dirty;
+    private volatile bool _dirty;
     private long _queueCounter;
     private bool _disposed;
 
@@ -44,7 +45,6 @@ public sealed class DownloadManager : IDisposable
     /// <summary>Raised on the owner thread.</summary>
     public event Action<DownloadItem>? Completed;
     public event Action<DownloadItem>? Failed;
-    /// <summary>The last item of the main queue finished (used for the post-queue action).</summary>
     /// <summary>Finished downloads and totals (also after they leave the list).</summary>
     public History History { get; } = new();
 
@@ -66,7 +66,6 @@ public sealed class DownloadManager : IDisposable
         // Idle (nothing running, no retry waiting) the timer does not wake the UI thread at all.
         _tickTimer = new Timer(_ => { if (_running.Count > 0 || _retriesPending || TotalSpeed > 0) Post(Tick); }, null, 500, 500);
         System.Net.NetworkInformation.NetworkChange.NetworkAvailabilityChanged += OnNetworkChanged;
-        // Checkpoints flush the partial files to disk first, so keep them a few seconds apart.
         _saveTimer = new Timer(_ => SaveCheckpoint(), null, 5000, 5000);
     }
 
@@ -75,6 +74,15 @@ public sealed class DownloadManager : IDisposable
         Settings = settings;
         GlobalLimiter.BytesPerSecond = settings.SpeedLimitKBps * 1024L;
         Pump();
+        UpdateGentleMode();
+    }
+
+    /// <summary>Low priority exactly while something downloads (setting "keep the PC responsive"). Switched on before a
+    /// download opens its file, because the disk priority is set on the open file.</summary>
+    private void UpdateGentleMode()
+    {
+        var want = Settings.GentleOnPc && _running.Count > 0;
+        if (want != GentleMode.IsOn && !GentleMode.Set(want)) Log.Warn("Priority not changed");
     }
 
     // ---------------- loading / saving ----------------
@@ -95,28 +103,66 @@ public sealed class DownloadManager : IDisposable
         Pump();
     }
 
+    private readonly ListSaver _saver = new();
+    private int _saveTick;
+    private int _checkpointing;
+
+    /// <summary>
+    /// How often the partial files are forced to the disk, so that a power cut or crash loses at most this much. Each
+    /// time the disk has to stop and write everything it holds back, which slows the whole PC down for a moment on a hard
+    /// disk: every 5 s (until 1.2.23) was far too often.
+    /// </summary>
+    public static readonly TimeSpan CheckpointInterval = TimeSpan.FromSeconds(30);
+
+    /// <summary>Writes the list in the background (the newest state wins). Owner thread.</summary>
+    public Task<bool> Save()
+    {
+        _dirty = false;
+        var saved = _saver.Save(Store.SerializeDownloads(Items.ToList()));
+        saved.ContinueWith(t => { if (!t.Result) _dirty = true; }, TaskScheduler.Default); // not written: the timer tries again
+        return saved;
+    }
+
+    /// <summary>Completes when every change so far is on the disk: only then may the browser drop its own copy.</summary>
+    public Task<bool> WhenSaved => _saver.WhenSaved;
+
+    /// <summary>Everything to the disk now, partial files included, and waits for it (Windows is shutting down; tests).</summary>
     public void SaveNow()
     {
         foreach (var r in _running.Values)
             if (r.Http != null) r.Item.Segments = r.Http.Checkpoint();
-        try { Store.SaveDownloads(Items.ToList()); _dirty = false; }
-        catch (Exception ex) { Log.Error("Saving list failed", ex); }
+        Save().GetAwaiter().GetResult(); // the writer never needs this thread
     }
 
+    /// <summary>
+    /// Every 5 s on a timer thread: writes the list when something changed; every <see cref="CheckpointInterval"/> also
+    /// forces the partial files to the disk and saves how far they are.
+    /// </summary>
     private void SaveCheckpoint()
     {
-        // Runs on a timer thread: take flushed snapshots here, then apply + save on the owner thread.
-        if (_running.Count == 0 && !_dirty) return;
-        List<(DownloadItem, List<SegmentState>)> snaps;
-        lock (_running) snaps = _running.Values.Where(r => r.Http != null).Select(r => (r.Item, r.Http!.Checkpoint())).ToList();
-        if (snaps.Count == 0 && !_dirty) return;
-        Post(() =>
+        var full = ++_saveTick % (int)(CheckpointInterval.TotalSeconds / 5) == 0 && _running.Count > 0;
+        if (!full && !_dirty) return;
+        if (Interlocked.Exchange(ref _checkpointing, 1) == 1) return; // the disk is still busy with the last one
+        try
         {
-            foreach (var (item, segs) in snaps)
-                if (segs.Count > 0) item.Segments = segs;
-            try { Store.SaveDownloads(Items.ToList()); _dirty = false; }
-            catch (Exception ex) { Log.Error("Saving list failed", ex); }
-        });
+            List<(Running Run, List<SegmentState> Segments)> snaps = [];
+            if (full)
+            {
+                List<Running> runs;
+                lock (_running) runs = _running.Values.Where(r => r.Http != null).ToList();
+                // Outside the lock: this can take seconds on a busy disk and the UI thread needs the lock.
+                var clock = Stopwatch.StartNew();
+                snaps = runs.Select(r => (r, r.Http!.Checkpoint())).ToList();
+                if (clock.Elapsed.TotalSeconds > 2) Log.Info($"Busy disk: writing {runs.Count} partial file(s) out took {clock.Elapsed.TotalSeconds:0.0} s");
+            }
+            Post(() =>
+            {
+                foreach (var (run, segments) in snaps)
+                    if (segments.Count > 0 && _running.TryGetValue(run.Item.Id, out var now) && now == run) run.Item.Segments = segments;
+                Save();
+            });
+        }
+        finally { Volatile.Write(ref _checkpointing, 0); }
     }
 
     private void MarkDirty() => _dirty = true;
@@ -155,7 +201,7 @@ public sealed class DownloadManager : IDisposable
         MarkDirty();
         Log.Info($"Added {item.Kind} {FileNames.Redact(item.Url)}");
         if (req.StartNow) StartNow(item);
-        SaveNow();
+        Save();
         return item;
     }
 
@@ -181,7 +227,7 @@ public sealed class DownloadManager : IDisposable
         };
         Items.Insert(0, item);
         MarkDirty();
-        SaveNow();
+        Save();
         return item;
     }
 
@@ -203,7 +249,7 @@ public sealed class DownloadManager : IDisposable
         var item = Add(copy);
         item.QueueId = null;
         MarkDirty();
-        SaveNow();
+        Save();
         return item;
     }
 
@@ -342,7 +388,7 @@ public sealed class DownloadManager : IDisposable
             item.QueueId = queueId;
         }
         MarkDirty();
-        SaveNow();
+        Save();
     }
 
     /// <summary>A queue was deleted: its items wait in the main queue.</summary>
@@ -394,7 +440,7 @@ public sealed class DownloadManager : IDisposable
         if (cookies is { Count: > 0 } && Settings.AcceptBrowserCookies) item.ProtectedCookies = Dpapi.Protect(Cookies.Serialize(cookies));
         item.Error = null;
         MarkDirty();
-        SaveNow();
+        Save();
         if (!wasRunning && item.Status != DownloadStatus.Completed) Resume(item);
     }
 
@@ -429,15 +475,16 @@ public sealed class DownloadManager : IDisposable
             RecycleBin.Send(item.FullPath);
         Items.Remove(item);
         MarkDirty();
-        SaveNow();
+        Save();
         Pump();
+        UpdateGentleMode();
     }
 
     public void ClearCompleted()
     {
         foreach (var item in Items.Where(i => i.Status == DownloadStatus.Completed).ToList()) Items.Remove(item);
         MarkDirty();
-        SaveNow();
+        Save();
     }
 
     /// <summary>Leftovers of a video job (parts, resume state, yt-dlp .part files).</summary>
@@ -497,6 +544,7 @@ public sealed class DownloadManager : IDisposable
         run.Limiter.BytesPerSecond = item.SpeedLimitKBps * 1024L;
         item.RetryAt = null;
         lock (_running) _running[item.Id] = run;
+        UpdateGentleMode();
 
         if (item.Kind == DownloadKind.Video)
         {
@@ -510,6 +558,7 @@ public sealed class DownloadManager : IDisposable
                 Engine = MakeOptions(item),
                 Limiters = [GlobalLimiter, run.Limiter],
                 RateLimitBytes = EffectiveLimit(item),
+                UserAgent = item.UserAgent,
                 BrowserCookies = Cookies.Deserialize(Dpapi.Unprotect(item.ProtectedCookies)),
             };
             run.Video.FileNameChanged = n => Post(() => { item.FileName = n; });
@@ -568,7 +617,7 @@ public sealed class DownloadManager : IDisposable
 
         var dl = new HttpDownloader(job, MakeOptions(item), GlobalLimiter, run.Limiter);
         run.Http = dl;
-        dl.Status = s => Post(() => item.StatusDetail = s);
+        dl.Status = s => Post(() => item.StatusDetail = s); // "changed"; waiting for a retry is read in Tick
         dl.Probed = info => Post(() =>
         {
             item.TotalBytes = info.TotalBytes;
@@ -768,7 +817,7 @@ public sealed class DownloadManager : IDisposable
                 item.SupportsResume = false;
             }
             item.Status = DownloadStatus.Error;
-            item.Error = ErrorCode(outcome);
+            item.Error = outcome.ErrorCode;
             Log.Warn($"Failed {FileNames.Redact(item.Url)}: {FileNames.RedactUrlsIn(item.Error)}"); // tool errors may quote full addresses
             if (Settings.AutoRetry && IsTransientError(item.Error) && item.AutoRetries < 10)
             {
@@ -780,8 +829,9 @@ public sealed class DownloadManager : IDisposable
         }
 
         MarkDirty();
-        SaveNow();
+        Save();
         Pump();
+        UpdateGentleMode();
 
         // Finished only when the last job ended by itself: a pause or a stopped queue is not the end (the after-queue
         // action may be sleep or shutdown), nor is a download still waiting for its automatic retry.
@@ -789,18 +839,6 @@ public sealed class DownloadManager : IDisposable
             && !Items.Any(i => i.QueueId == queueId && (i.IsActive || i.Status == DownloadStatus.Queued || i.RetryAt != null)))
             QueueFinished?.Invoke(queueId);
     }
-
-    /// <summary>Machine-readable error code; the UI translates it.</summary>
-    private static string ErrorCode(DownloadOutcome o) => o.Error switch
-    {
-        DownloadErrorKind.HttpStatus => $"http:{o.HttpStatus}",
-        DownloadErrorKind.DiskFull => "diskfull",
-        DownloadErrorKind.ContentChanged => "changed",
-        DownloadErrorKind.RangeUnsupported => "norange",
-        DownloadErrorKind.Network => "network",
-        DownloadErrorKind.FileSystem => "fs",
-        _ => "unknown:" + (o.Detail ?? ""),
-    };
 
     // ---------------- progress ----------------
 
@@ -820,6 +858,8 @@ public sealed class DownloadManager : IDisposable
                 bytes = r.Http.Downloaded;
                 size = r.Http.TotalBytes;
                 active = r.Http.ActiveWorkers;
+                if (r.Http.IsRetrying) r.Item.StatusDetail = "retry";
+                else if (r.Item.StatusDetail == "retry") r.Item.StatusDetail = null; // it is downloading again
             }
             else if (r.Video != null)
             {
@@ -895,7 +935,7 @@ public sealed class DownloadManager : IDisposable
             }
             if (r.Item.IsActive) r.Item.Status = DownloadStatus.Queued;
         }
-        SaveNow();
+        await Save().ConfigureAwait(true);
         History.Flush();
     }
 

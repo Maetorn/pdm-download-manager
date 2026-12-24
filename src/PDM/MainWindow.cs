@@ -422,6 +422,11 @@ internal sealed partial class MainWindow : PdmWindow
         _ => Enum.TryParse<FileCategory>(cat, out var fc) && i.Category == fc,
     };
 
+    private readonly Dictionary<string, int> _counts = new();
+    private static readonly Dictionary<FileCategory, string> CategoryNames = Enum.GetValues<FileCategory>().ToDictionary(c => c, c => c.ToString());
+
+    private static string CategoryKeyOf(FileCategory c) => CategoryNames[c];
+
     private bool Filter(object o)
     {
         if (o is not DownloadItem i) return false;
@@ -438,11 +443,21 @@ internal sealed partial class MainWindow : PdmWindow
         _app.NoteActivity();
         // Hidden in the tray or minimized: nothing on screen to update, so the list is not walked at all.
         if (!IsVisible || WindowState == WindowState.Minimized) return;
-        var items = _m.Items.ToList();
-        foreach (var key in _catCounts.Keys)
+        // One walk over the list for all counters.
+        _counts.Clear();
+        void Count(string key) => _counts[key] = _counts.GetValueOrDefault(key) + 1;
+        foreach (var i in _m.Items)
         {
-            var n = items.Count(i => Matches(i, key));
-            _catCounts[key].Text = n > 0 ? n.ToString(CultureInfo.CurrentCulture) : "";
+            Count("All");
+            if (i.IsActive || i.Status == DownloadStatus.Queued) Count("Active");
+            Count(i.Status == DownloadStatus.Completed ? "Finished" : "Unfinished");
+            Count(CategoryKeyOf(i.Category));
+            if (i.QueueId is { } q) Count(QueuePrefix + q);
+        }
+        foreach (var (key, text) in _catCounts)
+        {
+            var n = _counts.GetValueOrDefault(key);
+            text.Text = n > 0 ? n.ToString(CultureInfo.CurrentCulture) : "";
         }
         UpdateSpeedButton();
         var speed = speed0;
@@ -455,6 +470,7 @@ internal sealed partial class MainWindow : PdmWindow
 
     private bool? _browserOk;
     private Button? _speedButton;
+    private int _shownLimit = -1;
 
     private void ShowSpeedMenu(Button anchor)
     {
@@ -473,8 +489,9 @@ internal sealed partial class MainWindow : PdmWindow
     /// limit must be easy to see.</summary>
     private void UpdateSpeedButton()
     {
-        if (_speedButton == null) return;
         var kbps = _app.Settings.SpeedLimitKBps;
+        if (_speedButton == null || kbps == _shownLimit) return;
+        _shownLimit = kbps;
         if (_speedButton.Content is StackPanel { Children.Count: 2 } sp && sp.Children[1] is TextBlock caption)
         {
             var text = kbps > 0 ? Loc.F("SpeedLimitOn", Ui.Size(kbps * 1024L)) : Loc.T("SpeedLimitToggle");
@@ -828,7 +845,7 @@ internal sealed partial class MainWindow : PdmWindow
             if (FileNames.IsHttpUrl(t, out _)) url = t;
         }
         catch { }
-        new VideoWindow(_app, url ?? "", null, new List<MediaLink>(), null, null) { Owner = this }.Show();
+        new VideoWindow(_app, new VideoMessage(url ?? "", null, [], null, null)) { Owner = this }.Show();
     }
 
     // ---------------- window ----------------

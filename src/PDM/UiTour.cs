@@ -128,8 +128,8 @@ internal static class UiTour
         await Shot(history, "history");
         history.Close();
 
-        await ShowShot(new VideoWindow(app, "https://www.youtube.com/watch?v=aqz-KE-bpKQ", "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film",
-            [new MediaLink("https://cdn.example.org/media/big-buck-bunny-1080p.mp4", "video/mp4", 52_428_800, "1080p")], null, null), "video");
+        await ShowShot(new VideoWindow(app, new VideoMessage("https://www.youtube.com/watch?v=aqz-KE-bpKQ", "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film",
+            [new MediaLink("https://cdn.example.org/media/big-buck-bunny-1080p.mp4", "video/mp4", 52_428_800, "1080p")], null, null)), "video");
         await ShowShot(new GrabberWindow(app, "https://example.org/downloads/"), "grabber");
         await ShowShot(new DetailsWindow(app, paused), "details");
         await ShowShot(new ProgressWindow(app, paused), "progress");

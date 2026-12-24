@@ -81,8 +81,11 @@ public sealed partial class YtDlpRunner
         }
     }
 
-    /// <summary>Connections in use (1 for yt-dlp's own downloader).</summary>
-    public int ActiveConnections { get { lock (_directLock) return _engine?.ActiveWorkers ?? 1; } }
+    /// <summary>Connections in use (yt-dlp's own downloader: 1, or as many as pieces are fetched at once).</summary>
+    public int ActiveConnections { get { lock (_directLock) return _engine?.ActiveWorkers ?? (_inPieces && Stage == "download" ? ParallelPieces : 1); } }
+
+    /// <summary>The chosen formats are HLS/DASH.</summary>
+    private volatile bool _inPieces;
 
     public void SetConnections(int connections)
     {
@@ -134,6 +137,11 @@ public sealed partial class YtDlpRunner
         {
             return DownloadOutcome.Stopped;
         }
+        catch (VideoException ex)
+        {
+            // yt-dlp's own downloader would ask the same page in the same way and get the same answer.
+            return ex.Outcome;
+        }
         catch (Exception ex)
         {
             Log.Warn("Video: resolving formats failed: " + ex.GetType().Name);
@@ -147,8 +155,13 @@ public sealed partial class YtDlpRunner
             Log.Warn("Video: unreadable format info: " + ex.GetType().Name);
             return null;
         }
-        if (plan == null || (plan.Streams.Count > 1 && !_tools.HasFfmpeg)) return null;
+        if (plan == null || (plan.Streams.Count > 1 && !_tools.HasFfmpeg))
+        {
+            KeepInfo(json);
+            return null;
+        }
 
+        plan = plan with { FileName = FinalName(plan.FileName) };
         lock (_directLock)
         {
             _plan = plan;
@@ -197,7 +210,7 @@ public sealed partial class YtDlpRunner
             {
                 Url = uri,
                 UserAgent = string.IsNullOrWhiteSpace(stream.UserAgent) ? EngineOptions.DefaultUserAgent : stream.UserAgent!,
-                Referrer = stream.Referer ?? _referrer,
+                Referrer = stream.Referer ?? (_useStream ? _url : _referrer),
                 Cookies = _withCookies ? PDM.Core.Engine.Cookies.Build(BrowserCookies) : null,
                 TempPath = part,
             };
@@ -225,10 +238,11 @@ public sealed partial class YtDlpRunner
                 _engineIndex = i;
             }
             Stage = "download";
-            DownloadOutcome outcome;
-            // Saved every few seconds, so even a crash or power cut loses little.
-            using (new Timer(_ => SavePart(state, key, job, engine.Checkpoint(), done: false), null, 5000, 5000))
-                outcome = await engine.RunAsync(ct).ConfigureAwait(false);
+            // Saved now and then, so even a crash or power cut loses little.
+            var run = engine.RunAsync(ct);
+            while (await Task.WhenAny(run, Task.Delay(DownloadManager.CheckpointInterval, CancellationToken.None)).ConfigureAwait(false) != run)
+                SavePart(state, key, job, engine.Checkpoint(), done: false);
+            var outcome = await run.ConfigureAwait(false);
             if (outcome.Cancelled || ct.IsCancellationRequested)
             {
                 SavePart(state, key, job, engine.SnapshotSegments(), done: false);
@@ -236,9 +250,10 @@ public sealed partial class YtDlpRunner
             }
             if (!outcome.Completed)
             {
-                if (outcome.Error == DownloadErrorKind.DiskFull) return outcome;
                 Log.Warn($"Video: direct download of stream {i} failed ({outcome.Error} {outcome.HttpStatus})");
-                return null;
+                if (outcome.Error is not (DownloadErrorKind.ContentChanged or DownloadErrorKind.RangeUnsupported)) SavePart(state, key, job, engine.SnapshotSegments(), done: false);
+                // Out of space or no connection: yt-dlp's downloader would not get further. The parts stay for the next try.
+                return outcome.Error is DownloadErrorKind.DiskFull or DownloadErrorKind.Network ? outcome : null;
             }
             lock (_directLock)
             {
@@ -337,11 +352,11 @@ public sealed partial class YtDlpRunner
         if (_options.Container is "mp4" or "mkv" or "webm") { a.Add("--merge-output-format"); a.Add(_options.Container); }
         if (_tools.HasFfmpeg) { a.Add("--ffmpeg-location"); a.Add(_tools.Dir); }
         AddJsRuntime(a, _tools);
-        if (!string.IsNullOrEmpty(_referrer) && FileNames.IsHttpUrl(_referrer, out _)) { a.Add("--referer"); a.Add(_referrer!); }
+        AddRequestHeaders(a);
         if (_withCookies && File.Exists(CookieFile)) { a.Add("--cookies"); a.Add(CookieFile); }
         a.Add("-o"); a.Add(SingleTemplate);
         a.Add("--");
-        a.Add(_url);
+        a.Add(Source);
         psi.Environment["PYTHONIOENCODING"] = "utf-8";
         ApplyNetwork(psi);
 
@@ -359,12 +374,48 @@ public sealed partial class YtDlpRunner
             throw;
         }
         var json = await stdout.ConfigureAwait(false);
-        if (p.ExitCode != 0 || string.IsNullOrWhiteSpace(json))
-        {
-            var err = (await stderr.ConfigureAwait(false)).Split('\n').LastOrDefault(l => l.StartsWith("ERROR", StringComparison.Ordinal)) ?? "exit " + p.ExitCode;
-            throw new InvalidOperationException(err.Length > 300 ? err[..300] : err);
-        }
+        if (p.ExitCode != 0 || string.IsNullOrWhiteSpace(json)) throw Failed(p.ExitCode, await stderr.ConfigureAwait(false));
         return json;
+    }
+
+    /// <summary>Keeps yt-dlp's answer for its own downloader (<see cref="_infoFile"/>).</summary>
+    private void KeepInfo(string json)
+    {
+        try
+        {
+            var (reusable, pieces) = DescribeInfo(json);
+            _inPieces = pieces;
+            if (!reusable) return;
+            var file = Path.Combine(TempDir, "info.json");
+            File.WriteAllText(file, json, new UTF8Encoding(false));
+            _infoFile = file;
+        }
+        catch (Exception ex) { Log.Warn("Video: keeping the format info failed: " + ex.GetType().Name); }
+    }
+
+    /// <summary>Deleted after use: the stream addresses in it can hold login data.</summary>
+    private void DropInfo()
+    {
+        if (_infoFile != null) TryDelete(_infoFile);
+        _infoFile = null;
+        _inPieces = false;
+    }
+
+    /// <summary>
+    /// Reusable: yt-dlp can download from this -J output instead of reading the page again. Only one finished video: the
+    /// entries of a playlist are not taken from the file, and the addresses of a live stream go stale.
+    /// Pieces: the chosen formats are HLS or DASH.
+    /// </summary>
+    public static (bool Reusable, bool Pieces) DescribeInfo(string json)
+    {
+        using var doc = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 256 });
+        var root = doc.RootElement;
+        if (root.ValueKind != JsonValueKind.Object || Str(root, "_type") is not (null or "video")) return (false, false);
+        var live = root.TryGetProperty("is_live", out var l) && l.ValueKind == JsonValueKind.True;
+        var formats = root.TryGetProperty("requested_formats", out var rf) && rf.ValueKind == JsonValueKind.Array ? rf.EnumerateArray().ToList() : [root];
+        var pieces = formats.Any(f => f.ValueKind == JsonValueKind.Object && Str(f, "protocol") is { } p && (p.Contains("m3u8", StringComparison.Ordinal) || p.Contains("dash", StringComparison.Ordinal)));
+        // webpage_url: where yt-dlp looks again when an address does not work any more.
+        return (!live && Str(root, "webpage_url") != null && root.TryGetProperty("formats", out var all) && all.ValueKind == JsonValueKind.Array, pieces);
     }
 
     /// <summary>
@@ -411,7 +462,7 @@ public sealed partial class YtDlpRunner
         if (streams.Count == 2 && (!streams.Any(s => s.HasVideo) || !streams.Any(s => s.HasAudio && !s.HasVideo))) return null;
 
         var name = Str(root, "filename") ?? Str(root, "_filename");
-        name = string.IsNullOrWhiteSpace(name) ? (Str(root, "title") ?? "video") + "." + streams[0].Ext : Path.GetFileName(name);
+        name = string.IsNullOrWhiteSpace(name) ? (Str(root, "title") ?? "video") + "." + streams[0].Ext : name[(name.LastIndexOfAny(['/', '\\']) + 1)..];
         if (streams.Count == 2 && container is "mp4" or "mkv" or "webm") name = Path.ChangeExtension(name, container);
         return new DirectPlan(streams, name);
     }

@@ -63,6 +63,7 @@ src/PDM.Core/                   Engine and everything without UI (also used by t
   Archives.cs                   Zip extraction (.NET) and 7z/rar/tar (Windows tar.exe), MOTW propagation
   BatchPattern.cs               "file[001-120].jpg" / "[a-z]" expansion
   DiskSpace.cs                  Free-space checks, disk-full error code
+  GentleMode.cs                 Low CPU, memory and disk priority while downloads run (without Windows' memory cap)
   History.cs                    Finished downloads + per-day totals (history.json), debounced saves
   ListTransfer.cs               Export/import of the list (.txt links / .json)
   Log.cs                        File logger with secret scrubbing, 7-day retention
@@ -70,7 +71,8 @@ src/PDM.Core/                   Engine and everything without UI (also used by t
   PdmJson.cs                    System.Text.Json source-generation context
   RecycleBin.cs                 Delete to Recycle Bin
   SiteGrabber.cs                Breadth-first crawl of pages for file links (http/https HTML only, size caps)
-  Store.cs                      Atomic JSON save with .bak (settings.json, downloads.json, history.json)
+  Store.cs                      Atomic JSON save with .bak (settings.json, downloads.json, history.json); ListSaver
+                                writes the download list in the background
   Engine/
     AddRequest.cs               What a new download asks for (URL, name, folder, cookies, referrer, queue…)
     Cookies.cs                  Cookie data from the extension; per-host container rules
@@ -96,6 +98,8 @@ src/PDM.Core/                   Engine and everything without UI (also used by t
     ToolManager.cs              Installs/updates yt-dlp, FFmpeg, Deno from official GitHub releases (SHA-256)
     YtDlpRunner.cs              Runs yt-dlp (argument list, no shell, config ignored), cookie strategy, retries
     YtDlpRunner.Direct.cs       Multi-connection path: yt-dlp resolves formats, HttpDownloader fetches, FFmpeg merges
+    VideoErrors.cs              yt-dlp's messages → reasons PDM can translate, and whether another try can help
+    FoundMedia.cs               Which of the streams found by the browser belongs to the video
     MediaConverter.cs           FFmpeg conversion to MP3/MP4 with progress
 
 src/PDM/                        WPF app
@@ -133,7 +137,8 @@ extension/opera/                Extension for Opera, Chrome, Edge (fixed ID via 
   _locales/{en,de,fr,it,tr}     Extension strings
 extension/firefox/manifest.json Firefox manifest (event page, add-on ID); other files shared with extension/opera
 
-tests/PDM.Tests/                Console test runner (61 tests on Windows) and TestServer.cs (local HTTP server)
+tests/PDM.Tests/                Console test runner (79 tests on Windows), TestServer.cs (local HTTP server),
+                                FakeYtDlp.cs (stand-in for yt-dlp), GentleBench.cs (measures the priorities)
 docs/PROJECT_OVERVIEW.md        This file
 ```
 
@@ -166,6 +171,8 @@ docs/PROJECT_OVERVIEW.md        This file
 - The engine (`HttpDownloader`, tool runners) works on its own copies and posts results back through the
   `SynchronizationContext`.
 - The manager's 1-second tick is skipped when nothing is active. The main window does no list work while hidden.
+- The window's thread never waits for the disk: the list is serialized there and written by `ListSaver`, files are
+  flushed by the engine's own threads. Only the shutdown saves synchronously.
 
 ### 4.2 Data on disk (`%LOCALAPPDATA%\PDM`)
 
@@ -189,7 +196,9 @@ Saves are atomic (temp file → `File.Replace` with `.bak`).
    - The file is preallocated under a temporary name.
    - Up to N connections (1–16) each fetch a byte range.
    - When a connection is free, the largest remaining range is split in half (dynamic segmentation).
-3. **Write path:** reads are gathered into one disk write per ≤128 KB or every 250 ms (ArrayPool buffers).
+3. **Write path:** reads are gathered into one disk write per ≤1 MB or every 250 ms (ArrayPool buffers). On drives that
+   cannot leave gaps in a file (exFAT, FAT32) the connections stay within 16 MB pieces close together. Progress is
+   flushed and saved every 30 s.
 4. **Resume:** segment positions are saved. On restart, a changed ETag, Last-Modified or size means the file is
    restarted from zero.
 5. **Errors:**
@@ -214,6 +223,14 @@ Saves are atomic (temp file → `File.Replace` with `.bak`).
     are tried with cookies first.
   - On failure the other choice is tried once.
   - Cookies are written to a temporary Netscape file that is deleted afterwards.
+- **HLS/DASH** goes to yt-dlp's own downloader with the answer of the first run (`--load-info-json`, so the page is
+  read once) and `--concurrent-fragments` (as many as PDM's connections; one with a speed limit).
+- **When it fails** (`VideoErrors`): the reason is stored as a code and shown in the user's language. An unreachable
+  site, a country block, DRM and a full disk are not tried again in another way; a lost connection is retried later.
+  Otherwise, if the browser has loaded a stream that clearly belongs to the video (`FoundMedia.StreamFor`: the clicked
+  video's own file, else the page's first playlist, never in feeds), PDM downloads that one, with the page as Referer
+  and Origin and the browser's user agent.
+- **Names:** a title from a web page never enters yt-dlp's output template; PDM puts it into the finished file's name.
 - **Deno** is installed with the tools and passed as `--js-runtimes deno:<path>`. yt-dlp runs it sandboxed
   (`--no-prompt --no-remote`, no `--allow-*`).
 - **Tools:**
@@ -258,7 +275,7 @@ Saves are atomic (temp file → `File.Replace` with `.bak`).
 ### 4.7 Localization
 
 - **App:**
-  - `Loc.T(key)` covers 369 keys.
+  - `Loc.T(key)` covers 382 keys.
   - The Turkish + English table is in `Loc.cs`; German, French and Italian are in `LocDe/Fr/It.cs`.
   - A missing key falls back to English.
   - Settings → General → Language offers Automatic (the Windows display language, English if unsupported) or a
@@ -372,7 +389,8 @@ There is no remote code, no `eval`, and no network requests from the extension e
 
 - **Local build:** `powershell -ExecutionPolicy Bypass -File build.ps1`. The output goes to `dist\` (see
   BUILD.md).
-- **Tests:** `tests/PDM.Tests`, a console runner, 61 tests on Windows. They cover:
+- **Tests:** `tests/PDM.Tests`, a console runner, 79 tests on Windows (`--part=1/4` runs every fourth one, `--only=text`
+  those with the text in their name). They cover:
   - file names, bridge validation, Firefox manifests, languages;
   - yt-dlp arguments and format choice, cookies, updater parsing;
   - batch patterns, retries, disk space, security helpers, settings migration;
@@ -380,9 +398,9 @@ There is no remote code, no `eval`, and no network requests from the extension e
   - an end-to-end engine against the local test server (parallel, no-range, bounded, drops, pause/resume,
     changed file, 429, 404/403, chunked, redirects, cookies, speed limit);
   - the manager end to end, job objects, IPC, and the native host exe.
-  - On Linux all but 4 Windows-only tests run.
+  - On Linux 3 Windows-only tests fail and a few are skipped; everything else runs.
 - **UI tour:** `ui-tour.yml` builds with `-p:UiTour=true` and runs `PDM.exe --ui-tour <dir> <lang> <theme>` for
-  5 languages × light/dark. It produces 270 screenshots and a report of text that is cut, clipped by a parent or
+  5 languages × light/dark. It produces 280 screenshots and a report of text that is cut, clipped by a parent or
   below 3:1 contrast. The last run reported none.
 - **Release:** every push to `main` builds, tests and publishes `v1.2.<run>`. Installed apps update themselves.
 
@@ -394,7 +412,10 @@ There is no remote code, no `eval`, and no network requests from the extension e
 - The manager tick runs only while something is active. The main window skips list work while hidden or
   minimized, and the browser-bridge status is cached.
 - When idle in the tray the app runs a GC and trims its working set. GC is non-concurrent and workstation.
-- Disk writes are batched (≤128 KB / 250 ms). Buffers come from `ArrayPool`.
+- Disk writes are batched (≤1 MB / 250 ms). Buffers come from `ArrayPool`.
+- While downloads run PDM lowers its CPU, memory and disk priority (`GentleMode`). Windows' own background mode is not
+  used: it caps the process at about 31 MB of RAM and makes it page all the time (measured, see TEST_RESULTS.md).
+- Segment bars redraw only when something visible changed; minimized progress windows only update their title.
 - `PDM.exe` is uncompressed single-file with ReadyToRun, so it maps straight from disk and starts faster.
 - The extension uses narrow `webRequest` filters. The content script has no timers while idle, handles mouse
   moves once per frame, and only looks at videos when the page has any.

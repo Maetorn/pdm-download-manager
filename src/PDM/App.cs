@@ -151,11 +151,11 @@ internal sealed class PdmApp : Application
             // The extension cancels the browser's own download when PDM says ok, so ok is only sent once PDM really
             // has it (added to the list, or its window is open). Anything else answers an error and the browser keeps it.
             case DownloadMessage d:
-                return OnUiAsync(() => HandleDownloads(d), BridgeProtocol.Ok(d.Items.Count));
+                return OnUiAsync(() => HandleDownloads(d), BridgeProtocol.Ok(d.Items.Count), saved: true);
             case VideoMessage v:
                 return OnUiAsync(() =>
                 {
-                    new VideoWindow(this, v.PageUrl, v.Title, v.Media, v.UserAgent, v.Cookies, v.Referrer).ShowAndActivate();
+                    new VideoWindow(this, v).ShowAndActivate();
                     return true;
                 }, BridgeProtocol.Ok(1));
             case UpdateExtensionMessage { Firefox: true }:
@@ -166,12 +166,15 @@ internal sealed class PdmApp : Application
         }
     }
 
-    /// <summary>Runs <paramref name="act"/> on the UI thread; <paramref name="ok"/> if it succeeded, an error otherwise.</summary>
-    private async Task<byte[]> OnUiAsync(Func<bool> act, byte[] ok)
+    /// <summary>Runs <paramref name="act"/> on the UI thread; <paramref name="ok"/> if it succeeded, an error otherwise.
+    /// <paramref name="saved"/>: only answers once the download list is on the disk (without holding up the window).</summary>
+    private async Task<byte[]> OnUiAsync(Func<bool> act, byte[] ok, bool saved = false)
     {
         try
         {
-            return await Dispatcher.InvokeAsync(act) ? ok : BridgeProtocol.Error("app");
+            if (!await Dispatcher.InvokeAsync(act)) return BridgeProtocol.Error("app");
+            if (saved) await Manager.WhenSaved.ConfigureAwait(false);
+            return ok;
         }
         catch (Exception ex)
         {
@@ -180,7 +183,6 @@ internal sealed class PdmApp : Application
         }
     }
 
-    /// <summary>True when PDM took the download(s): saved in the list (and shown in its add window when asked).</summary>
     // Links the user cancelled in PDM's own window. Like IDM: after the second cancel of the same link PDM stops
     // asking and lets the browser download it (the bridge answers "declined", the browser keeps its download).
     private readonly Dictionary<string, (int Cancels, DateTime At)> _cancelled = new(StringComparer.Ordinal);
@@ -204,6 +206,7 @@ internal sealed class PdmApp : Application
     private bool LinkDeclined(string url) =>
         _cancelled.TryGetValue(LinkKey(url), out var c) && c.Cancels >= CancelsBeforeDeclining && DateTime.UtcNow - c.At < CancelMemory;
 
+    /// <summary>True when PDM took the download(s): in the list (and shown in its add window when asked).</summary>
     private bool HandleDownloads(DownloadMessage m)
     {
         try
@@ -553,7 +556,6 @@ internal sealed class PdmApp : Application
     /// <summary>Keeps Windows from sleeping while something downloads (screen may still turn off).</summary>
     public void UpdatePowerState()
     {
-        UpdateBackgroundMode();
         LogLoad();
         var want = Settings.PreventSleep && Manager.ActiveCount > 0;
         if (want == _keepAwake) return;
@@ -561,8 +563,7 @@ internal sealed class PdmApp : Application
         Native.SetThreadExecutionState(want ? Native.ES_CONTINUOUS | Native.ES_SYSTEM_REQUIRED : Native.ES_CONTINUOUS);
     }
 
-    private bool _background;
-    private DateTime _loadAt = DateTime.UtcNow;
+    private DateTime? _loadSince;
     private TimeSpan _loadCpu;
 
     /// <summary>
@@ -572,30 +573,22 @@ internal sealed class PdmApp : Application
     /// </summary>
     private void LogLoad()
     {
-        if (Manager.ActiveCount == 0) { _loadAt = DateTime.UtcNow; return; }
+        if (Manager.ActiveCount == 0) { _loadSince = null; return; }
         var now = DateTime.UtcNow;
-        if (now - _loadAt < TimeSpan.FromSeconds(30)) return;
+        if (now - _loadSince < TimeSpan.FromSeconds(30)) return;
         try
         {
-            using var me = System.Diagnostics.Process.GetCurrentProcess();
+            using var me = Process.GetCurrentProcess();
             var cpu = me.TotalProcessorTime;
-            var share = _loadCpu == TimeSpan.Zero ? 0 : (cpu - _loadCpu).TotalSeconds / (now - _loadAt).TotalSeconds / Environment.ProcessorCount * 100;
-            Log.Info($"Load: PDM CPU {share:0.0}% of the PC, memory {me.WorkingSet64 / (1024 * 1024)} MB, threads {me.Threads.Count}, " +
-                     $"downloads {Manager.ActiveCount}, speed {Ui.Speed(Manager.TotalSpeed)}, background priority {(_background ? "on" : "off")}");
-            _loadCpu = cpu;
+            if (_loadSince is { } since)
+            {
+                var share = (cpu - _loadCpu).TotalSeconds / (now - since).TotalSeconds / Environment.ProcessorCount * 100;
+                Log.Info($"Load: PDM CPU {share:0.0}% of the PC, memory {me.WorkingSet64 / (1024 * 1024)} MB, threads {me.Threads.Count}, " +
+                         $"downloads {Manager.ActiveCount}, speed {Ui.Speed(Manager.TotalSpeed)}, low priority {(GentleMode.IsOn ? "on" : "off")}");
+            }
+            (_loadSince, _loadCpu) = (now, cpu);
         }
         catch { }
-        _loadAt = now;
-    }
-
-    /// <summary>Low CPU / disk / memory priority while something downloads (setting "keep the PC responsive").</summary>
-    private void UpdateBackgroundMode()
-    {
-        var want = Settings.GentleOnPc && Manager.ActiveCount > 0;
-        if (want == _background) return;
-        if (Native.SetBackgroundMode(want)) _background = want;
-        else if (!want) _background = false;
-        Log.Info("Background priority " + (_background ? "on" : "off"));
     }
 
     private static readonly int[] SpeedPresetsKBps = [512, 1024, 2048, 5120, 10240];

@@ -20,6 +20,8 @@ internal static class Program
 
     private static async Task<int> Main(string[] args)
     {
+        if (FakeYtDlp.IsThisProcess) return FakeYtDlp.Run(args);
+        if (args.Length == 4 && args[0] == GentleBench.ChildArgument) return await GentleBench.RunChildAsync(args);
         // The whole suite runs under the app's process protections, so anything they would break shows up here.
         Hardening.Apply();
         _work = Path.Combine(Path.GetTempPath(), "pdm-tests-" + Guid.NewGuid().ToString("N")[..8]);
@@ -29,6 +31,13 @@ internal static class Program
         Log.Init(AppPaths.LogDir);
         _srv = new TestServer();
         var hostExe = args.FirstOrDefault(a => a.EndsWith("PDM.NativeHost.exe", StringComparison.OrdinalIgnoreCase));
+        // "--part=2/4": every fourth test starting with the second, so the suite can run as four processes at once.
+        if (args.FirstOrDefault(a => a.StartsWith("--part=", StringComparison.Ordinal)) is { } part)
+        {
+            var numbers = part["--part=".Length..].Split('/').Select(int.Parse).ToArray();
+            (_part, _parts) = (numbers[0] - 1, numbers[1]);
+        }
+        _only = args.FirstOrDefault(a => a.StartsWith("--only=", StringComparison.Ordinal))?["--only=".Length..] ?? ""; // tests with this in their name
 
         var sw = Stopwatch.StartNew();
         // ---- unit ----
@@ -52,6 +61,9 @@ internal static class Program
         Run("Cookies: Netscape cookies.txt for yt-dlp", TestNetscapeCookies);
         Run("Updater: release parsing, versions, checksum", TestUpdater);
         Run("Video: direct-stream plan from yt-dlp JSON (multi-connection path)", TestDirectPlan);
+        Run("Video: which answers of yt-dlp its own downloader can take over", TestReusableAnswer);
+        Run("Video: yt-dlp's messages → reasons PDM can translate", TestVideoErrors);
+        Run("Video: which of the streams found by the browser belongs to the video", TestFoundMedia);
         Run("Batch pattern: [001-003], [a-c], several ranges, descending, cap", TestBatchPattern);
         Run("Auto retry: only transient errors are retried", TestTransientErrors);
         Run("Disk space: free bytes, room check, disk-full error code", TestDiskSpace);
@@ -60,6 +72,7 @@ internal static class Program
         Run("Queues: old 'inQueue' lists load into the main queue; queue ids round-trip", TestQueueIds);
         Run("Archives: zip extracts into a new folder; '..' entry refused and nothing left behind", TestZipExtract);
         Run("History: totals per day, survives reload, clear", TestHistory);
+        await RunAsync("List: written in the background, the caller does not wait for the disk, the newest state wins", TestListSaver);
         Run("Export/import: .json round trip, links found in text, only http(s), no duplicates", TestListTransfer);
         Run("Proxy: address parsing (host:port, http, socks5; bad ones refused)", TestProxyParse);
         Run("Grabber: links from HTML (relative, <base>, entities, no javascript:/#)", TestExtractLinks);
@@ -67,6 +80,7 @@ internal static class Program
 
         // ---- engine (local HTTP server) ----
         await RunAsync("1 Parallel download 24 MB, 8 connections, SHA-256", TestParallel);
+        await RunAsync("1b Drives without gaps in files (exFAT): connections stay close together, hash OK", TestClosePieces);
         await RunAsync("2 Server without Range → single connection fallback", TestNoRange);
         await RunAsync("2b Bounded requests (1 MB pieces, YouTube style) → OK, hash OK", TestBoundedRequests);
         await RunAsync("2c Bounded requests + connection drops → retries, hash OK", TestBoundedWithDrops);
@@ -77,6 +91,7 @@ internal static class Program
         await RunAsync("7b 429 + Retry-After → waits and succeeds", Test429);
         await RunAsync("7c 404 → fails with HTTP 404", Test404);
         await RunAsync("7d 403 → fails with HTTP 403", Test403);
+        await RunAsync("7e While it waits to try again the list says so, and stops saying it when data arrives again", TestRetryText);
         await RunAsync("Unknown size (chunked) → OK", TestChunked);
         await RunAsync("Redirect → follows, uses final URL", TestRedirect);
         await RunAsync("Cookies sent only to their own host across redirects", TestCookiesScoped);
@@ -99,7 +114,9 @@ internal static class Program
         await RunAsync("Grabber: depth, same site, file types, file behind a page-like link", TestGrabber);
         await RunAsync("Convert: webm (VP9/Opus) → MP4 (H.264/AAC) and → MP3 with FFmpeg", TestConvert);
         await RunAsync("yt-dlp cookies: YouTube without cookies first; login sites with them; the other choice on failure", TestYtDlpCookieChoice);
+        await RunAsync("Video: no useless second run, HLS pieces in parallel, the stream the browser found when a page fails", TestVideoRecovery);
         await RunAsync("Tool job: no child processes, limit reads back, closing it ends the tool", TestToolJob);
+        await RunAsync("Gentle mode: lower priority without a memory cap", TestGentleMode);
         await RunAsync("IPC: named pipe round trip (current-user only)", TestPipe);
         if (hostExe != null && File.Exists(hostExe))
         {
@@ -123,8 +140,15 @@ internal static class Program
 
     // ------------------------------------------------------------------ harness
 
+    private static int _part, _parts = 1, _number;
+
+    private static string _only = "";
+
+    private static bool IsOurs(string name) => _number++ % _parts == _part && name.Contains(_only, StringComparison.OrdinalIgnoreCase);
+
     private static void Run(string name, Action test)
     {
+        if (!IsOurs(name)) return;
         try { test(); Pass(name); }
         catch (SkippedException skip) { Skip(name, skip.Message); }
         catch (Exception ex) { Fail(name, ex); }
@@ -132,6 +156,7 @@ internal static class Program
 
     private static async Task RunAsync(string name, Func<Task> test)
     {
+        if (!IsOurs(name)) return;
         _srv.ResetCounters();
         var sw = Stopwatch.StartNew();
         try
@@ -148,6 +173,8 @@ internal static class Program
     private sealed class SkippedException(string reason) : Exception(reason);
     private static int _skip;
 
+    /// <summary>A measured value shown under the next result.</summary>
+    private static void Note(string text) => Report.Add("      " + text);
     private static void Pass(string name) { _pass++; Report.Add("PASS  " + name); Console.Write('.'); }
     private static void Skip(string name, string reason) { _skip++; Report.Add($"SKIP  {name}\n      {reason}"); Console.Write('s'); }
     private static void Fail(string name, Exception ex) { _fail++; Report.Add($"FAIL  {name}\n      {ex.GetType().Name}: {ex.Message}"); Console.Write('F'); }
@@ -368,6 +395,10 @@ internal static class Program
         var bad = (VideoMessage)BridgeProtocol.Parse(Wrap(ExtensionInfo.Origin,
             "{\"type\":\"video\",\"pageUrl\":\"https://player.example/embed/1\",\"referrer\":\"javascript:alert(1)\"}"), Allowed);
         Assert(bad.Referrer == null, "non-http referrer dropped");
+        Assert(!v.FromFeed && !v.Media[0].Clicked, "flags off by default");
+        var feed = (VideoMessage)BridgeProtocol.Parse(Wrap(ExtensionInfo.Origin,
+            "{\"type\":\"video\",\"pageUrl\":\"https://x.com/a/status/1\",\"feed\":true,\"media\":[{\"url\":\"https://cdn/x.mp4\",\"clicked\":true}]}"), Allowed);
+        Assert(feed.FromFeed && feed.Media[0].Clicked, "feed and clicked video");
     }
 
     private static void TestNetscapeCookies()
@@ -407,6 +438,69 @@ internal static class Program
         var single = YtDlpRunner.ParseDirectPlan("{\"title\":\"Clip\",\"url\":\"https://cdn.example/clip.mp4\",\"protocol\":\"https\",\"ext\":\"mp4\",\"vcodec\":\"avc1\",\"acodec\":\"mp4a\"}", "mkv")!;
         Eq(1, single.Streams.Count, "progressive: one stream");
         Eq("Clip.mp4", single.FileName, "single stream keeps its own extension");
+    }
+
+    private static void TestReusableAnswer()
+    {
+        const string hls = """{"_type":"video","webpage_url":"https://a.example/v","formats":[],"protocol":"m3u8_native","url":"https://a.example/x.m3u8"}""";
+        Eq((true, true), YtDlpRunner.DescribeInfo(hls), "HLS: reusable, in pieces");
+        Eq((false, true), YtDlpRunner.DescribeInfo(hls.Replace("\"_type\"", "\"is_live\":true,\"_type\"")), "live: its addresses go stale");
+        Eq((false, false), YtDlpRunner.DescribeInfo("""{"_type":"playlist","entries":[]}"""), "playlist: its entries are not taken from the file");
+        Eq((true, true), YtDlpRunner.DescribeInfo(hls.Replace("\"m3u8_native\"", "\"https\",\"requested_formats\":[{\"protocol\":\"https\"},{\"protocol\":\"http_dash_segments\"}]")), "DASH picture or sound");
+    }
+
+    private static void TestVideoErrors()
+    {
+        // Messages of the real yt-dlp (2026.12.12), from its source.
+        foreach (var (code, message) in new[]
+        {
+            ("network", "ERROR: [generic] Unable to download webpage: [Errno 11001] getaddrinfo failed (caused by TransportError('[Errno 11001] getaddrinfo failed'))"),
+            ("network", "ERROR: [vimeo] 1: Unable to download JSON metadata: [WinError 10054] Varolan bir bağlantı uzaktaki bir ana bilgisayar tarafından zorla kapatıldı (caused by TransportError(...))"),
+            ("network", "ERROR: unable to download video data: [WinError 10060] Bağlanılan uygun olarak belli bir süre içinde yanıt vermediğinden bir bağlantı kurulamadı"),
+            ("network", "ERROR: [generic] Unable to download webpage: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: Hostname mismatch (_ssl.c:1007) (caused by CertificateVerifyError(...))"),
+            ("network", "ERROR: [generic] Unable to download webpage: The read operation timed out (caused by TransportError('The read operation timed out'))"),
+            (VideoErrors.Geo, "ERROR: [site] 1: This video is not available from your location due to geo restriction"),
+            (VideoErrors.Geo, "ERROR: [youtube] abc: Video unavailable. The uploader has not made this video available in your country"),
+            (VideoErrors.Geo, "ERROR: [site] 1: Unable to download webpage: HTTP Error 451: Unavailable For Legal Reasons (caused by <HTTPError 451: Unavailable For Legal Reasons>)"),
+            ("unknown:drm", "ERROR: [site] 1: This video is DRM protected"),
+            (VideoErrors.Login, "ERROR: [youtube] abc: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication."),
+            (VideoErrors.Login, "ERROR: [Instagram] abc: Requested content is not available, rate-limit reached or login required. Use --cookies, --cookies-from-browser, --username and --password"),
+            (VideoErrors.Login, "ERROR: [site] 1: This video is only available for registered users. Use --cookies"),
+            (VideoErrors.Refused, "ERROR: [generic] Got HTTP Error 403 caused by Cloudflare anti-bot challenge; try again with  --extractor-args \"generic:impersonate\""),
+            (VideoErrors.Refused, "ERROR: unable to download video data: HTTP Error 403: Forbidden"),
+            (VideoErrors.Gone, "ERROR: [generic] Unable to download webpage: HTTP Error 404: Not Found (caused by <HTTPError 404: Not Found>)"),
+            (VideoErrors.Gone, "ERROR: [youtube] abc: Video unavailable. This video has been removed by the uploader"),
+            ("http:429", "ERROR: [site] 1: Unable to download webpage: HTTP Error 429: Too Many Requests (caused by <HTTPError 429: Too Many Requests>)"),
+            ("http:503", "ERROR: [site] 1: Unable to download webpage: HTTP Error 503: Service Unavailable"),
+            (VideoErrors.Unsupported, "ERROR: Unsupported URL: https://example.org/page"),
+            (VideoErrors.Unsupported, "ERROR: [generic] page: No video formats found!; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template."),
+            (VideoErrors.Unsupported, "ERROR: [twitter] 1: No video could be found in this tweet"),
+            ("unknown:[youtube] abc: Requested format is not available. Use --list-formats for a list of available formats", "ERROR: [youtube] abc: Requested format is not available. Use --list-formats for a list of available formats"),
+            ("unknown:[site] 1: An odd thing happened", "ERROR: [site] 1: An odd thing happened; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template. Confirm you are on the latest version using  yt-dlp -U"),
+        })
+            Eq(code, VideoErrors.Read(message).ErrorCode, message);
+
+        bool Again(string message) => VideoErrors.WorthAnotherTry(VideoErrors.Read(message));
+        Assert(Again("ERROR: Unsupported URL: https://a.example") && Again("ERROR: HTTP Error 403: Forbidden") && Again("ERROR: login required") && Again("ERROR: something new"), "another way to ask may help");
+        Assert(!Again("ERROR: timed out") && !Again("ERROR: This video is DRM protected") && !Again("ERROR: not available in your country"), "nothing else to try");
+        Assert(!VideoErrors.WorthAnotherTry(DownloadOutcome.Done) && !VideoErrors.WorthAnotherTry(DownloadOutcome.Stopped) && !VideoErrors.WorthAnotherTry(DownloadOutcome.Fail(DownloadErrorKind.DiskFull)), "finished, stopped, disk full");
+        Assert(DownloadManager.IsTransientError(VideoErrors.Read("ERROR: timed out").ErrorCode) && DownloadManager.IsTransientError(VideoErrors.Read("ERROR: HTTP Error 503: x").ErrorCode), "retried automatically");
+        Assert(!VideoErrors.ForLog("ERROR: Unsupported URL: https://a.example/p?token=secret").Contains("secret"), "log without queries");
+    }
+
+    private static void TestFoundMedia()
+    {
+        static VideoMessage Page(bool feed, params MediaLink[] media) => new("https://a.example/v", null, [.. media], null, null, null, feed);
+        var ad = new MediaLink("https://ads.example/spot.mp4", "video/mp4", 5_000_000, null);
+        var master = new MediaLink("https://cdn.example/hls/master.m3u8?t=1", null, -1, null);
+        var quality = new MediaLink("https://cdn.example/hls/720.m3u8", "application/vnd.apple.mpegurl", -1, null);
+        var clicked = new MediaLink("https://cdn.example/clip.mp4", "video/mp4", -1, null, Clicked: true);
+        Eq(clicked.Url, FoundMedia.StreamFor(Page(false, master, clicked)), "the clicked video's own file");
+        Eq(clicked.Url, FoundMedia.StreamFor(Page(true, master, clicked)), "in a feed too");
+        Eq(master.Url, FoundMedia.StreamFor(Page(false, ad, master, quality)), "else the first playlist: the list of all qualities");
+        Eq(null, FoundMedia.StreamFor(Page(true, ad, master)), "feed: could be the neighbour's");
+        Eq(null, FoundMedia.StreamFor(Page(false, ad)), "a file nobody clicked is a guess");
+        Assert(FoundMedia.IsPlaylist("https://a.example/x", "application/dash+xml") && FoundMedia.IsPlaylist("https://a.example/m.MPD?x=1") && !FoundMedia.IsPlaylist("https://a.example/v.mp4", "video/mp4"), "playlist by type or name");
     }
 
     private static void TestUpdater()
@@ -789,12 +883,13 @@ internal static class Program
 
     private static async Task<(DownloadOutcome outcome, string path, HttpDownloader dl)> Download(string url, int connections = 8,
         DownloadJob? job = null, Func<HttpDownloader, Task>? during = null, CancellationToken ct = default, SpeedLimiter? limiter = null, long maxRequestBytes = 0,
-        SpeedLimiter? ownLimiter = null)
+        SpeedLimiter? ownLimiter = null, long closePieces = 0)
     {
         var path = Path.Combine(_work, Guid.NewGuid().ToString("N") + ".bin");
         job ??= new DownloadJob { Url = new Uri(url) };
-        var dl = new HttpDownloader(job, new EngineOptions { Connections = connections, MaxRetries = 8, RetryDelayScale = 0.05, StallTimeout = TimeSpan.FromSeconds(10), MaxRequestBytes = maxRequestBytes },
-            new[] { limiter, ownLimiter }.OfType<SpeedLimiter>().ToArray());
+        var options = new EngineOptions { Connections = connections, MaxRetries = 8, RetryDelayScale = 0.05, StallTimeout = TimeSpan.FromSeconds(10), MaxRequestBytes = maxRequestBytes };
+        if (closePieces > 0) (options.KeepWritesClose, options.ClosePieceBytes) = (true, closePieces);
+        var dl = new HttpDownloader(job, options, new[] { limiter, ownLimiter }.OfType<SpeedLimiter>().ToArray());
         dl.ResolveTempPath = _ => path;
         var run = dl.RunAsync(ct);
         if (during != null) await during(dl);
@@ -827,6 +922,49 @@ internal static class Program
         // On loopback the server can push several MB into socket buffers before a shortened segment's
         // connection is closed; those bytes count as "served" but are discarded. Real links waste far less.
         Assert(_srv.BytesServed < size * 1.15, $"no large re-download ({_srv.BytesServed})");
+        Assert((File.GetAttributes(path) & FileAttributes.SparseFile) == 0, "not left as a sparse file");
+    }
+
+    private static async Task TestClosePieces()
+    {
+        const long size = 24L * 1024 * 1024 + 999, piece = 1024 * 1024;
+        long widest = 0;
+        var workers = 0;
+        var (o, path, _) = await Download($"{_srv.Base}/file/{size}?mode=slow", 4, closePieces: piece, during: async d =>
+        {
+            while (d.TotalBytes < 0 || d.Downloaded < size)
+            {
+                // Distance between the first missing byte and the furthest byte written.
+                var parts = d.SnapshotSegments();
+                var missing = parts.Where(p => p.Position <= p.End).Select(p => p.Position).DefaultIfEmpty(size).Min();
+                var furthest = parts.Where(p => p.Position > p.Start).Select(p => p.Position).DefaultIfEmpty(0).Max();
+                widest = Math.Max(widest, furthest - missing);
+                workers = Math.Max(workers, d.ActiveWorkers);
+                await Task.Delay(5);
+            }
+        });
+        Assert(o.Completed, "completed: " + o);
+        Eq(TestServer.ExpectedSha(size), Sha(path), "sha256");
+        Assert(workers >= 3, $"several connections ({workers})");
+        Assert(widest <= 8 * piece, $"connections stay close together: up to {widest / 1024} KB apart (spread over the file it would be {size / 1024 * 3 / 4} KB)");
+    }
+
+    private static async Task TestRetryText()
+    {
+        const long size = 24L * 1024 * 1024; // about two seconds at this pace: long enough for the list to be refreshed
+        var seen = new List<string>();
+        var (mgr, item) = await ManagerDownload($"{_srv.Base}/file/{size}?mode=r429,slow", during: (m, i) => _ = Task.Run(async () =>
+        {
+            for (var t = 0; t < 400 && i.Status != DownloadStatus.Completed; t++)
+            {
+                var now = i.StatusDetail ?? (i.DownloadedBytes > 0 ? "data" : "");
+                lock (seen) if (now.Length > 0 && (seen.Count == 0 || seen[^1] != now)) seen.Add(now);
+                await Task.Delay(20);
+            }
+        }));
+        Eq(DownloadStatus.Completed, item.Status, "status");
+        lock (seen) Eq("retry,data", string.Join(",", seen), "what the list showed");
+        mgr.Dispose();
     }
 
     private static async Task TestBoundedRequests()
@@ -1097,6 +1235,7 @@ internal static class Program
         Assert(File.Exists(item.FullPath), "final file exists");
         Assert(!File.Exists(item.TempPath), "temp file gone");
         Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256");
+        Assert((File.GetAttributes(item.FullPath) & FileAttributes.SparseFile) == 0, "an ordinary file, not a sparse one (Windows does not mount sparse .iso files)");
         // Attachment Services treats 127.0.0.1 as the local intranet and may not add a mark; write check is done separately.
         var marked = AttachmentScanner.HasZoneIdentifier(item.FullPath);
         var probe = Path.Combine(_work, "motw.txt");
@@ -1199,7 +1338,7 @@ internal static class Program
         mgr.Dispose();
     }
 
-    private static Task TestPendingHandOver()
+    private static async Task TestPendingHandOver()
     {
         var settings = new AppSettings { DownloadFolder = Path.Combine(_work, "pending") };
         settings.Normalize();
@@ -1209,7 +1348,9 @@ internal static class Program
         lock (mgr) pending = mgr.AddPending(new AddRequest { Url = url, Cookies = [] });
         Eq(DownloadStatus.Paused, pending.Status, "waits for the user");
         Eq(null, pending.QueueId, "in no queue (Start queue does not start it)");
-        // Already on disk: a new manager (PDM restarted or crashed) still has it.
+        // What the browser waits for before it drops its own copy. Then it is on disk: a new manager (PDM restarted or
+        // crashed) still has it.
+        Assert(await mgr.WhenSaved.WaitAsync(TimeSpan.FromSeconds(10)), "written");
         var again = new DownloadManager(settings, new TestContext());
         again.Load();
         Assert(again.Items.Any(i => i.Id == pending.Id), "saved before the answer");
@@ -1220,7 +1361,19 @@ internal static class Program
             Eq(pending, mgr.FindDuplicate(url), "others do see it");
         }
         mgr.Dispose();
-        return Task.CompletedTask;
+    }
+
+    private static async Task TestListSaver()
+    {
+        var saver = new ListSaver();
+        List<DownloadItem> List(int n) => [new DownloadItem { Url = "https://example.com/" + n }];
+        var sw = Stopwatch.StartNew();
+        Task<bool> last = Task.FromResult(false);
+        for (var i = 1; i <= 200; i++) last = saver.Save(Store.SerializeDownloads(List(i)));
+        Assert(sw.ElapsedMilliseconds < 1000, $"200 saves asked for in {sw.ElapsedMilliseconds} ms");
+        Assert(await last.WaitAsync(TimeSpan.FromSeconds(20)), "written");
+        Eq("https://example.com/200", Store.LoadDownloads().Single().Url, "the newest state is on the disk");
+        Assert(await saver.WhenSaved, "nothing left to write");
     }
 
     private static async Task TestHeaderTimeout()
@@ -1398,46 +1551,17 @@ internal static class Program
     /// (signed-in clients need a JavaScript runtime) and like Instagram does without them.</summary>
     private static async Task TestYtDlpCookieChoice()
     {
-        if (OperatingSystem.IsWindows()) { throw new SkippedException("needs a script as yt-dlp: Linux only"); }
-        var dir = Path.Combine(_work, "fake-ytdlp");
-        Directory.CreateDirectory(dir);
-        var script = Path.Combine(dir, "yt-dlp.exe");
-        File.WriteAllText(script, """
-            #!/usr/bin/env python3
-            import sys, os
-            args = sys.argv[1:]
-            here = os.path.dirname(os.path.abspath(__file__))
-            with open(os.path.join(here, 'calls.log'), 'a') as f:
-                f.write(('C ' if '--cookies' in args else 'N ') + ('J' if '-J' in args else 'D') + '\n')
-            url = args[-1]
-            cookies = '--cookies' in args
-            if 'v=age' in url and not cookies:
-                sys.stderr.write('ERROR: [youtube] age: Sign in to confirm your age. This video may be inappropriate for some users.\n'); sys.exit(1)
-            if 'youtube.com' in url and cookies and 'v=age' not in url:
-                sys.stderr.write('ERROR: [youtube] abc: Requested format is not available. Use --list-formats for a list of available formats\n'); sys.exit(1)
-            if 'instagram.com' in url and not cookies:
-                sys.stderr.write('ERROR: [Instagram] abc: Requested content is not available, rate-limit reached or login required\n'); sys.exit(1)
-            if '-J' in args:
-                print('{"title":"T","duration":5,"extractor_key":"X","formats":[{"format_id":"1","vcodec":"avc1","acodec":"mp4a","height":720}]}'); sys.exit(0)
-            home = [a[5:] for a in args if a.startswith('home:')][0]
-            os.makedirs(home, exist_ok=True)  # the real yt-dlp creates its output folder too
-            out = os.path.join(home, 'video.mp4')
-            open(out, 'wb').write(b'x' * 1000)
-            target = args[args.index('--print-to-file') + 2]
-            open(target, 'a').write(out + '\n')
-            """.Replace("\r", ""));
-        File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var dir = FakeYtDlp.Install(Path.Combine(_work, "fake-ytdlp"));
         var tools = new ToolManager(dir);
-        var log = Path.Combine(dir, "calls.log");
         var cookies = new List<CookieData> { new() { Name = "SAPISID", Value = "x", Domain = ".youtube.com", Path = "/" } };
+        string Calls() => string.Join(",", FakeYtDlp.Calls(dir));
 
         async Task<(DownloadOutcome, string)> Download(string url)
         {
-            File.WriteAllText(log, "");
             var folder = Path.Combine(_work, "fake-out-" + Guid.NewGuid().ToString("N")[..6]);
             var runner = new YtDlpRunner(tools, url, folder, new VideoOptions { Format = YtDlpRunner.FormatFor(720) }, null) { BrowserCookies = cookies };
             var outcome = await runner.RunAsync(CancellationToken.None);
-            return (outcome, string.Join(",", File.ReadAllLines(log)));
+            return (outcome, Calls());
         }
 
         var (yt, ytCalls) = await Download("https://www.youtube.com/watch?v=abc");
@@ -1469,14 +1593,108 @@ internal static class Program
         Assert(!Directory.Exists(YtDlpRunner.JobTempDir("https://www.instagram.com/p/two/", new VideoOptions { Format = YtDlpRunner.FormatFor(720) }, second.JobId)), "job folder cleaned up");
 
         // Info query ("Get qualities"): the same choice, and the other one when the first fails.
-        File.WriteAllText(log, "");
+        Calls();
         var info = await YtDlpRunner.GetInfoAsync(tools, "https://www.youtube.com/watch?v=abc", false, CancellationToken.None, cookies);
-        Eq("T", info.Title, "youtube info");
-        Eq("N J", string.Join(",", File.ReadAllLines(log)), "youtube info without cookies");
-        File.WriteAllText(log, "");
+        Eq("video", info.Title, "youtube info");
+        Eq("N J", Calls(), "youtube info without cookies");
         var withLogin = await YtDlpRunner.GetInfoAsync(tools, "https://www.instagram.com/p/abc/", false, CancellationToken.None, cookies);
-        Eq("T", withLogin.Title, "instagram info");
-        Eq("C J", string.Join(",", File.ReadAllLines(log)), "instagram info with cookies");
+        Eq("video", withLogin.Title, "instagram info");
+        Eq("C J", Calls(), "instagram info with cookies");
+    }
+
+    private static async Task TestVideoRecovery()
+    {
+        var dir = FakeYtDlp.Install(Path.Combine(_work, "fake-recovery"));
+        var tools = new ToolManager(dir);
+        var folder = Path.Combine(_work, "recovered");
+        List<FakeYtDlp.Call> calls = [];
+        List<string> names = [];
+        string Calls() => string.Join(",", calls);
+        async Task<DownloadOutcome> Get(string page, string? stream = null, string? title = null, bool own = false, long limit = 0, Guid job = default)
+        {
+            names = [];
+            var runner = new YtDlpRunner(tools, page, folder, new VideoOptions { Format = YtDlpRunner.FormatFor(720), StreamUrl = stream, Title = title, OwnTitle = own }, "https://top.example/")
+            {
+                BrowserCookies = [new() { Name = "sid", Value = "x", Domain = ".unknown.example", Path = "/" }],
+                Engine = new EngineOptions { Connections = 8, MaxRetries = 1 }, UserAgent = "Browser/9", RateLimitBytes = limit,
+                JobId = job == default ? Guid.NewGuid() : job, FileNameChanged = names.Add,
+            };
+            var outcome = await runner.RunAsync(CancellationToken.None);
+            calls = FakeYtDlp.Calls(dir);
+            if (outcome.Completed) Assert(File.Exists(runner.OutputPath), "file is there: " + runner.OutputPath);
+            return outcome;
+        }
+
+        // No connection, or not for this country: asking again (other cookies, own downloader, found stream) only costs time.
+        Eq("network", (await Get("https://down.example/v", "https://cdn.example/a.m3u8")).ErrorCode, "no connection");
+        Eq("C J", Calls(), "no connection: asked once, PDM's automatic retry does the rest");
+        Eq(VideoErrors.Geo, (await Get("https://geo.example/v", "https://cdn.example/a.m3u8")).ErrorCode, "not in this country");
+        Eq("C J", Calls(), "country block: asked once");
+        Eq(VideoErrors.Unsupported, (await Get("https://unknown.example/watch")).ErrorCode, "a page yt-dlp does not know");
+        Eq("C J,N J", Calls(), "unknown page: both cookie choices, no second run for its own downloader");
+
+        // HLS: the answer of the first run is used for the download, pieces are fetched in parallel.
+        Assert((await Get("https://hls.example/v")).Completed, "HLS video");
+        Eq("C J,C D", Calls(), "HLS: two runs");
+        Eq("8", calls[1].After("--concurrent-fragments"), "pieces at once");
+        Assert(calls[1].After("--load-info-json") is { } info && !File.Exists(info) && !calls[1].Args.Contains("https://hls.example/v"), "the page is not read twice; its answer is deleted afterwards");
+        Eq("https://top.example/", calls[1].After("--referer"), "top page as referer");
+        Assert(!calls[0].Args.Contains("--user-agent"), "pages: yt-dlp's own browser name");
+        Assert((await Get("https://hls.example/v", limit: 100_000)).Completed && calls[1].After("--concurrent-fragments") == null && calls[1].After("--limit-rate") == "100000", "with a speed limit one piece at a time");
+
+        // The page does not work, but the browser has found the stream.
+        Assert((await Get("https://unknown.example/watch", "https://cdn.example/live/master.m3u8", "AC/DC $HOME %(id)s ~ 100%")).Completed, "found stream");
+        Eq("C J,C J,C D", Calls(), "page, then the stream");
+        Eq("https://cdn.example/live/master.m3u8", calls[1].Args[^1], "the stream's address");
+        Eq("https://unknown.example/watch", calls[1].After("--referer"), "the player's page as referer");
+        Eq("Origin:https://unknown.example", calls[1].After("--add-headers"), "origin as the page's player sent it");
+        Eq("Browser/9", calls[2].After("--user-agent"), "the browser's name");
+        Eq("AC_DC $HOME %(id)s ~ 100% 720p.mp4", names[^1], "a stream has no title: the page's is used, and yt-dlp never sees it");
+        Assert(names.All(n => n == names[^1]), "the same name while downloading: " + string.Join(" | ", names));
+        Assert(!calls.Any(c => c.Args.Any(a => a.Contains("$HOME"))), "title not passed on");
+
+        // A plain file goes through PDM's own engine.
+        Assert((await Get("https://unknown.example/watch", _srv.Base + "/file/300000", "clip.mp4", own: true)).Completed, "found file");
+        Eq("C J,C J", Calls(), "no download by yt-dlp");
+        Eq("clip.mp4", names[^1], "a typed name stays as it is");
+        Eq(300000L, new FileInfo(Path.Combine(folder, "clip.mp4")).Length, "whole file");
+
+        // Interrupted while the stream was loading: the next try goes on with it instead of asking the page again.
+        var job = Guid.NewGuid();
+        Eq("network", (await Get("https://unknown.example/watch", "https://down.example/a.m3u8", job: job)).ErrorCode, "the stream's server is away");
+        Eq("C J,C J", Calls(), "page and stream");
+        Eq("network", (await Get("https://unknown.example/watch", "https://down.example/a.m3u8", job: job)).ErrorCode, "still away");
+        Eq("C J", Calls(), "only the stream");
+        // A stream that does not work either: the page's reason is the one to show.
+        Eq(VideoErrors.Unsupported, (await Get("https://unknown.example/watch", "https://geo.example/a.m3u8")).ErrorCode, "page's reason");
+
+        var failure = await Throws<VideoException>(() => YtDlpRunner.GetInfoAsync(tools, "https://geo.example/v", true, CancellationToken.None));
+        Eq(VideoErrors.Geo, failure.Outcome.ErrorCode, "\"Get qualities\" says why, too");
+    }
+
+    private static async Task<T> Throws<T>(Func<Task> action) where T : Exception
+    {
+        try { await action(); }
+        catch (T ex) { return ex; }
+        throw new Exception("expected " + typeof(T).Name);
+    }
+
+    private static async Task TestGentleMode()
+    {
+        if (!OperatingSystem.IsWindows()) { throw new SkippedException("process priorities: Windows only"); }
+        var dir = Path.Combine(_work, "gentle");
+        Directory.CreateDirectory(dir);
+        var url = _srv.Base + "/file/800000000?mode=plain";
+        var normal = await GentleBench.MeasureAsync("normal", url, dir);
+        var gentle = await GentleBench.MeasureAsync("gentle", url, dir);
+        // Only for the log: Windows' own background mode, which 1.2.23 used.
+        var background = await GentleBench.MeasureAsync("background", url, dir);
+        Note($"normal priority:          {normal}");
+        Note($"gentle mode (used):       {gentle}");
+        Note($"background mode (1.2.23): {background}");
+        // The child keeps touching 120 MB; whoever caps the memory cannot keep it in RAM.
+        Assert(gentle.WorkingSetMB >= 100, $"memory is not capped: only {gentle.WorkingSetMB} MB of the window stayed in RAM");
+        Assert(gentle.PageFaults < 10 * Math.Max(normal.PageFaults, 20_000), $"no constant paging: {gentle.PageFaults} page faults against {normal.PageFaults}");
     }
 
     private static async Task TestPipe()

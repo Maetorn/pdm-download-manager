@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using PDM.Core.Engine;
 using PDM.Core.Models;
 using PDM.Core.Security;
@@ -61,6 +62,17 @@ public sealed partial class YtDlpRunner
     /// <summary>Speed limit for yt-dlp's own downloader, bytes/s (0 = none). PDM's engine uses Limiters instead.</summary>
     public long RateLimitBytes { get; set; }
 
+    /// <summary>The browser's name for itself. Only sent when a stream found by the browser is fetched: some servers hand
+    /// a stream only to the program that asked for it first. For pages yt-dlp chooses its own.</summary>
+    public string? UserAgent { get; set; }
+
+    /// <summary>The page did not work and this run takes the stream the browser found there (<see cref="VideoOptions.StreamUrl"/>).</summary>
+    private bool _useStream;
+    private string Source => _useStream ? _options.StreamUrl! : _url;
+
+    /// <summary>yt-dlp's answer for this page, kept so that its own downloader does not read the page a second time.</summary>
+    private string? _infoFile;
+
     private string CookieFile => Path.Combine(TempDir, "cookies.txt");
 
     /// <summary>Whether this attempt gives yt-dlp the browser cookies (see <see cref="CookiesFirst"/>).</summary>
@@ -86,11 +98,6 @@ public sealed partial class YtDlpRunner
         var h = u.Host.ToLowerInvariant();
         return h is "youtube.com" or "youtu.be" or "youtube-nocookie.com" or "www.youtube-nocookie.com" || h.EndsWith(".youtube.com", StringComparison.Ordinal);
     }
-
-    /// <summary>A yt-dlp failure that the other cookie choice may fix (not a stop, DRM, missing tool or disk error).</summary>
-    private static bool WorthOtherCookieChoice(DownloadOutcome o) =>
-        !o.Completed && !o.Cancelled && o.Error == DownloadErrorKind.Unknown
-        && o.Detail is { } d && d.Contains("ERROR", StringComparison.Ordinal) && d != "drm" && !d.Contains("ytdlp-missing", StringComparison.Ordinal);
 
     private bool WriteCookieFile()
     {
@@ -147,7 +154,29 @@ public sealed partial class YtDlpRunner
     /// <summary>Where yt-dlp puts its finished files while the job runs (inside the job's temp folder).</summary>
     private string OutDir => Path.Combine(TempDir, "out");
 
-    private string SingleTemplate => "%(title).150B" + QualitySuffix + ".%(ext)s";
+    /// <summary>PDM names the file itself: the user typed a title, or a stream found by the browser has none.</summary>
+    private bool OwnName => !_options.Playlist && !string.IsNullOrWhiteSpace(_options.Title) && (_options.OwnTitle || _useStream || FoundMedia.IsPlaylist(_url));
+
+    /// <summary>In place of such a title. It can come from a web page and yt-dlp would expand %(…)s, $NAME and "~" in it,
+    /// so it never gets into the template; <see cref="FinalName"/> puts it into the finished file's name.</summary>
+    private const string NoTitle = "video";
+
+    private string SingleTemplate => (OwnName ? NoTitle : "%(title).150B") + QualitySuffix + ".%(ext)s";
+
+    /// <summary>The name PDM gives a file that yt-dlp called <paramref name="name"/>.</summary>
+    private string FinalName(string name)
+    {
+        if (!OwnName || !name.StartsWith(NoTitle, StringComparison.Ordinal)) return name;
+        var title = FileNames.FromTitle(_options.Title, NoTitle);
+        var ext = Path.GetExtension(name);
+        if (ext.Length > 1 && title.Length > ext.Length && title.EndsWith(ext, StringComparison.OrdinalIgnoreCase)) title = title[..^ext.Length];
+        if (title.Length > 150) title = title[..(char.IsHighSurrogate(title[149]) ? 149 : 150)].TrimEnd(' ', '.');
+        var rest = name[NoTitle.Length..];
+        return title + (_options.OwnTitle ? QualityPart().Replace(rest, "") : rest); // a typed name stays as it was typed
+    }
+
+    [GeneratedRegex(@"^ \d+p(?=\.)")]
+    private static partial Regex QualityPart();
 
     public List<string> BuildArguments()
     {
@@ -165,9 +194,10 @@ public sealed partial class YtDlpRunner
         };
         if (_tools.HasFfmpeg) { a.Add("--ffmpeg-location"); a.Add(_tools.Dir); }
         AddJsRuntime(a, _tools);
-        if (!string.IsNullOrEmpty(_referrer) && FileNames.IsHttpUrl(_referrer, out _)) { a.Add("--referer"); a.Add(_referrer!); }
+        AddRequestHeaders(a);
         if (_withCookies && BrowserCookies is { Count: > 0 }) { a.Add("--cookies"); a.Add(CookieFile); }
         if (RateLimitBytes > 0) { a.Add("--limit-rate"); a.Add(RateLimitBytes.ToString(CultureInfo.InvariantCulture)); }
+        if (ParallelPieces > 1) { a.Add("--concurrent-fragments"); a.Add(ParallelPieces.ToString(CultureInfo.InvariantCulture)); }
 
         if (_options.Playlist)
         {
@@ -205,9 +235,32 @@ public sealed partial class YtDlpRunner
             a.Add("--sub-langs"); a.Add(string.IsNullOrWhiteSpace(_options.SubtitleLangs) ? DefaultSubtitleLangs() : _options.SubtitleLangs);
             if (!_options.AudioOnly) a.Add("--embed-subs");
         }
+        if (_infoFile != null)
+        {
+            // yt-dlp reads the page again by itself when these addresses do not work any more.
+            a.Add("--load-info-json");
+            a.Add(_infoFile);
+            return a;
+        }
         a.Add("--");
-        a.Add(_url);
+        a.Add(Source);
         return a;
+    }
+
+    /// <summary>HLS and DASH videos come in hundreds of small pieces; several are fetched at once, as PDM's own engine does
+    /// with files. With a speed limit one at a time: yt-dlp applies the limit to every piece by itself.</summary>
+    private int ParallelPieces => RateLimitBytes > 0 ? 1 : Math.Clamp(Engine?.Connections ?? 8, 1, 16);
+
+    /// <summary>The page the request comes from; for a stream found by the browser also what the browser sent when the
+    /// page's player asked for it, because some servers check that.</summary>
+    private void AddRequestHeaders(IList<string> a)
+    {
+        var referrer = _useStream ? _url : _referrer;
+        if (FileNames.IsHttpUrl(referrer, out var page)) { a.Add("--referer"); a.Add(referrer!); }
+        var playlist = FoundMedia.IsPlaylist(Source);
+        if (!_useStream && !playlist) return;
+        if (playlist && page != null && referrer != Source) { a.Add("--add-headers"); a.Add("Origin:" + page.GetLeftPart(UriPartial.Authority)); }
+        if (!string.IsNullOrWhiteSpace(UserAgent)) { a.Add("--user-agent"); a.Add(UserAgent!); }
     }
 
     /// <summary>
@@ -240,7 +293,11 @@ public sealed partial class YtDlpRunner
     public async Task<DownloadOutcome> RunAsync(CancellationToken ct)
     {
         try { return await RunCoreAsync(ct).ConfigureAwait(false); }
-        finally { DeleteCookieFile(); }
+        finally
+        {
+            DeleteCookieFile();
+            DropInfo();
+        }
     }
 
     private async Task<DownloadOutcome> RunCoreAsync(CancellationToken ct)
@@ -250,19 +307,42 @@ public sealed partial class YtDlpRunner
         AdoptLegacyTempDir(_url, _options, JobId);
         Directory.CreateDirectory(TempDir);
         var hasCookies = WriteCookieFile();
-        _withCookies = hasCookies && CookiesFirst(_url);
-        var outcome = await RunAttemptAsync(ct).ConfigureAwait(false);
-        if (hasCookies && WorthOtherCookieChoice(outcome))
+        var stream = FileNames.IsHttpUrl(_options.StreamUrl, out _) ? _options.StreamUrl : null;
+        DownloadOutcome? page = null;
+        if (stream == null || !File.Exists(StreamMarker)) // after a pause: do not ask a page again that did not work
         {
-            _withCookies = !_withCookies;
-            Log.Info("Video: trying again " + (_withCookies ? "with" : "without") + " the browser cookies");
-            ResetDirect();
-            _base = _lastFileBytes = 0;
-            Interlocked.Exchange(ref _downloaded, 0);
-            Interlocked.Exchange(ref _total, 0);
-            outcome = await RunAttemptAsync(ct).ConfigureAwait(false);
+            _withCookies = hasCookies && CookiesFirst(_url);
+            page = await RunAttemptAsync(ct).ConfigureAwait(false);
+            // A page yt-dlp does not know stays unknown with a login; the found stream is the better next step then.
+            if (hasCookies && VideoErrors.WorthAnotherTry(page) && !(stream != null && page.Detail == VideoErrors.Unsupported))
+            {
+                _withCookies = !_withCookies;
+                Log.Info("Video: trying again " + (_withCookies ? "with" : "without") + " the browser cookies");
+                StartOver();
+                page = await RunAttemptAsync(ct).ConfigureAwait(false);
+            }
+            if (stream == null || !VideoErrors.WorthAnotherTry(page)) return page;
+            Log.Info("Video: the page did not work, taking the stream the browser found on it");
+            StartOver();
+            try { File.WriteAllText(StreamMarker, ""); } catch { }
         }
-        return outcome;
+        _useStream = true;
+        _withCookies = hasCookies;
+        var found = await RunAttemptAsync(ct).ConfigureAwait(false);
+        if (VideoErrors.WorthAnotherTry(found)) TryDelete(StreamMarker); // its address may have expired: begin with the page next time
+        // What the page said explains more than what a guessed stream says.
+        return found.Completed || found.Cancelled || page == null || found.Error is DownloadErrorKind.Network or DownloadErrorKind.DiskFull or DownloadErrorKind.FileSystem ? found : page;
+    }
+
+    private string StreamMarker => Path.Combine(TempDir, "use-stream");
+
+    private void StartOver()
+    {
+        ResetDirect();
+        DropInfo();
+        _base = _lastFileBytes = 0;
+        Interlocked.Exchange(ref _downloaded, 0);
+        Interlocked.Exchange(ref _total, 0);
     }
 
     private async Task<DownloadOutcome> RunAttemptAsync(CancellationToken ct)
@@ -333,8 +413,9 @@ public sealed partial class YtDlpRunner
             return DownloadOutcome.Done;
         }
         var err = lastError.ToString();
-        if (err.Contains("DRM", StringComparison.OrdinalIgnoreCase)) return DownloadOutcome.Fail(DownloadErrorKind.Unknown, 0, "drm");
-        return DownloadOutcome.Fail(DownloadErrorKind.Unknown, 0, string.IsNullOrEmpty(err) ? $"yt-dlp exit {proc.ExitCode}" : Trim(err));
+        if (err.Length == 0) return DownloadOutcome.Fail(DownloadErrorKind.Unknown, 0, $"yt-dlp exit {proc.ExitCode}");
+        Log.Warn("yt-dlp: " + VideoErrors.ForLog(err));
+        return VideoErrors.Read(err);
     }
 
     /// <summary>Final path from the result file; if yt-dlp wrote none, the newest new media file in the folder.</summary>
@@ -360,7 +441,6 @@ public sealed partial class YtDlpRunner
             }
         }
         catch (Exception ex) { Log.Warn("yt-dlp result: " + ex.GetType().Name); }
-        if (OutputPath != null) FileNameChanged?.Invoke(Path.GetFileName(OutputPath));
     }
 
     /// <summary>Moves what yt-dlp produced from the job folder into the target folder, never over an existing file
@@ -377,7 +457,7 @@ public sealed partial class YtDlpRunner
                 var relative = Path.GetRelativePath(OutDir, file); // inside OutDir by construction (it was enumerated there)
                 var dir = Path.GetFullPath(Path.Combine(_folder, Path.GetDirectoryName(relative) ?? ""));
                 Directory.CreateDirectory(dir);
-                var target = Path.Combine(dir, FileNames.MakeUnique(dir, Path.GetFileName(relative)));
+                var target = Path.Combine(dir, FileNames.MakeUnique(dir, FinalName(Path.GetFileName(relative))));
                 File.Move(file, target);
                 moved[file] = target;
             }
@@ -394,8 +474,6 @@ public sealed partial class YtDlpRunner
             OutputPath = null; // reported as a failure rather than pointing at a file that is not there
         }
     }
-
-    private static string Trim(string s) => s.Length > 300 ? s[..300] + "…" : s;
 
     private void OnLine(string line)
     {
@@ -418,11 +496,6 @@ public sealed partial class YtDlpRunner
             _speed = speed > 0 ? speed : null;
             Stage = "download";
         }
-        else if (line.StartsWith("PDMFILE ", StringComparison.Ordinal))
-        {
-            OutputPath = line[8..].Trim();
-            FileNameChanged?.Invoke(Path.GetFileName(OutputPath));
-        }
         else if (line.StartsWith("[Merger]", StringComparison.Ordinal) || line.StartsWith("[VideoRemuxer]", StringComparison.Ordinal))
         {
             Stage = "merge";
@@ -436,9 +509,13 @@ public sealed partial class YtDlpRunner
         else if (line.StartsWith("[download] Destination:", StringComparison.Ordinal))
         {
             var name = Path.GetFileName(line["[download] Destination:".Length..].Trim());
-            if (!string.IsNullOrEmpty(name)) FileNameChanged?.Invoke(name);
+            // "Title 1080p.f137.mp4" is only the picture; the finished file has no format number in its name.
+            if (!string.IsNullOrEmpty(name)) FileNameChanged?.Invoke(FinalName(FormatPart().Replace(name, "")));
         }
     }
+
+    [GeneratedRegex(@"\.f[\w-]+(?=\.\w{2,5}$)")]
+    private static partial Regex FormatPart();
 
     private static long ParseLong(string s) =>
         double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? (long)d : -1;
@@ -447,8 +524,9 @@ public sealed partial class YtDlpRunner
         double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? d : -1;
 
     /// <summary>Asks yt-dlp for the title and available qualities without downloading.
-    /// Cookies are tried first or only after a failure, as for downloads (<see cref="CookiesFirst"/>).</summary>
-    public static async Task<VideoInfo> GetInfoAsync(ToolManager tools, string url, bool playlist, CancellationToken ct, List<CookieData>? cookies = null)
+    /// Cookies are tried first or only after a failure, as for downloads (<see cref="CookiesFirst"/>).
+    /// Throws <see cref="VideoException"/> when yt-dlp says why it cannot.</summary>
+    public static async Task<VideoInfo> GetInfoAsync(ToolManager tools, string url, bool playlist, CancellationToken ct, List<CookieData>? cookies = null, string? referrer = null)
     {
         if (!tools.HasYtDlp) throw new InvalidOperationException("ytdlp-missing");
         string? cookieFile = null;
@@ -464,12 +542,12 @@ public sealed partial class YtDlpRunner
             var first = cookieFile != null && CookiesFirst(url) ? cookieFile : null;
             try
             {
-                return await GetInfoCoreAsync(tools, url, playlist, first, ct).ConfigureAwait(false);
+                return await GetInfoCoreAsync(tools, url, playlist, first, referrer, ct).ConfigureAwait(false);
             }
-            catch (Exception ex) when (cookieFile != null && ex is not OperationCanceledException && !ex.Message.Contains("DRM", StringComparison.OrdinalIgnoreCase))
+            catch (VideoException ex) when (cookieFile != null && VideoErrors.WorthAnotherTry(ex.Outcome))
             {
                 Log.Info("Video info: trying again " + (first == null ? "with" : "without") + " the browser cookies");
-                return await GetInfoCoreAsync(tools, url, playlist, first == null ? cookieFile : null, ct).ConfigureAwait(false);
+                return await GetInfoCoreAsync(tools, url, playlist, first == null ? cookieFile : null, referrer, ct).ConfigureAwait(false);
             }
         }
         finally
@@ -498,7 +576,7 @@ public sealed partial class YtDlpRunner
         }
     }
 
-    private static async Task<VideoInfo> GetInfoCoreAsync(ToolManager tools, string url, bool playlist, string? cookieFile, CancellationToken ct)
+    private static async Task<VideoInfo> GetInfoCoreAsync(ToolManager tools, string url, bool playlist, string? cookieFile, string? referrer, CancellationToken ct)
     {
         var psi = new ProcessStartInfo(tools.YtDlpPath)
         {
@@ -511,6 +589,7 @@ public sealed partial class YtDlpRunner
         foreach (var a in new[] { "--ignore-config", "--no-colors", "-J", playlist ? "--flat-playlist" : "--no-playlist" })
             psi.ArgumentList.Add(a);
         AddJsRuntime(psi.ArgumentList, tools);
+        if (FileNames.IsHttpUrl(referrer, out _)) { psi.ArgumentList.Add("--referer"); psi.ArgumentList.Add(referrer!); }
         if (cookieFile != null) { psi.ArgumentList.Add("--cookies"); psi.ArgumentList.Add(cookieFile); }
         psi.ArgumentList.Add("--");
         psi.ArgumentList.Add(url);
@@ -530,12 +609,17 @@ public sealed partial class YtDlpRunner
             throw;
         }
         var json = await stdoutTask.ConfigureAwait(false);
-        if (p.ExitCode != 0 || string.IsNullOrWhiteSpace(json))
-        {
-            var err = (await stderrTask.ConfigureAwait(false)).Split('\n').LastOrDefault(l => l.StartsWith("ERROR")) ?? "yt-dlp failed";
-            throw new InvalidOperationException(Trim(err.Trim()));
-        }
+        if (p.ExitCode != 0 || string.IsNullOrWhiteSpace(json)) throw Failed(p.ExitCode, await stderrTask.ConfigureAwait(false));
         return ParseInfo(json);
+    }
+
+    /// <summary>The exception for a yt-dlp run that gave no answer: with its reason if it printed one.</summary>
+    private static Exception Failed(int exitCode, string stderr)
+    {
+        var err = stderr.Split('\n').LastOrDefault(l => l.StartsWith("ERROR", StringComparison.Ordinal))?.Trim();
+        if (err == null) return new InvalidOperationException("yt-dlp exit " + exitCode);
+        Log.Warn("yt-dlp: " + VideoErrors.ForLog(err));
+        return new VideoException(VideoErrors.Read(err));
     }
 
     public static VideoInfo ParseInfo(string json)

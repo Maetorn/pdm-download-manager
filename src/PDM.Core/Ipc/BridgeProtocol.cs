@@ -20,9 +20,11 @@ public sealed record ShowMessage : BridgeMessage;
 public sealed record UpdateExtensionMessage(bool Firefox) : BridgeMessage;
 public sealed record ArgsMessage(string[] Args) : BridgeMessage;
 public sealed record DownloadMessage(List<AddRequest> Items, bool Interactive, string Source) : BridgeMessage;
-public sealed record MediaLink(string Url, string? Mime, long Size, string? Label);
-/// <summary>PageUrl is the page (or embedded player frame) to give yt-dlp; Referrer is the top page when they differ.</summary>
-public sealed record VideoMessage(string PageUrl, string? Title, List<MediaLink> Media, string? UserAgent, List<CookieData>? Cookies, string? Referrer = null) : BridgeMessage;
+/// <summary>Clicked: the file of the very video whose button was pressed.</summary>
+public sealed record MediaLink(string Url, string? Mime, long Size, string? Label, bool Clicked = false);
+/// <summary>PageUrl is the page (or embedded player frame) to give yt-dlp; Referrer is the top page when they differ.
+/// FromFeed: the video was one of many on the page, so <paramref name="Media"/> holds other videos' streams too.</summary>
+public sealed record VideoMessage(string PageUrl, string? Title, List<MediaLink> Media, string? UserAgent, List<CookieData>? Cookies, string? Referrer = null, bool FromFeed = false) : BridgeMessage;
 
 public sealed class BridgeException(string code) : Exception(code)
 {
@@ -104,8 +106,7 @@ public static class BridgeProtocol
                     });
                 }
                 if (list.Count == 0) throw new BridgeException("no-valid-items");
-                var interactive = m.TryGetProperty("interactive", out var i) && i.ValueKind == JsonValueKind.True;
-                return new DownloadMessage(list, interactive, Str(m, "source", 32) ?? "capture");
+                return new DownloadMessage(list, True(m, "interactive"), Str(m, "source", 32) ?? "capture");
             }
             case "video":
             {
@@ -119,10 +120,10 @@ public static class BridgeProtocol
                         if (e.ValueKind != JsonValueKind.Object) continue;
                         var url = Str(e, "url");
                         if (!FileNames.IsHttpUrl(url, out _)) continue;
-                        media.Add(new MediaLink(url!, Str(e, "mime", 200), Long(e, "size"), Str(e, "label", 200)));
+                        media.Add(new MediaLink(url!, Str(e, "mime", 200), Long(e, "size"), Str(e, "label", 200), True(e, "clicked")));
                     }
                 }
-                return new VideoMessage(page!, Str(m, "title", 500), media, Str(m, "userAgent", 1024), ParseCookies(m), HttpOrNull(Str(m, "referrer")));
+                return new VideoMessage(page!, Str(m, "title", 500), media, Str(m, "userAgent", 1024), ParseCookies(m), HttpOrNull(Str(m, "referrer")), True(m, "feed"));
             }
             default:
                 throw new BridgeException("type");
@@ -145,9 +146,9 @@ public static class BridgeProtocol
                 Value = Str(c, "value", 8192) ?? "",
                 Domain = domain,
                 Path = Str(c, "path", 1024) ?? "/",
-                Secure = c.TryGetProperty("secure", out var s) && s.ValueKind == JsonValueKind.True,
-                HostOnly = c.TryGetProperty("hostOnly", out var h) && h.ValueKind == JsonValueKind.True,
-                HttpOnly = c.TryGetProperty("httpOnly", out var ho) && ho.ValueKind == JsonValueKind.True,
+                Secure = True(c, "secure"),
+                HostOnly = True(c, "hostOnly"),
+                HttpOnly = True(c, "httpOnly"),
             });
         }
         return list.Count > 0 ? list : null;
@@ -159,6 +160,8 @@ public static class BridgeProtocol
         var s = v.GetString();
         return s != null && s.Length <= max ? s : null;
     }
+
+    private static bool True(JsonElement e, string name) => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
 
     private static long Long(JsonElement e, string name) =>
         e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var l) && l >= 0 ? l : -1;

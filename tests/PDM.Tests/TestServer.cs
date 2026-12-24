@@ -21,6 +21,7 @@ namespace PDM.Tests;
 ///   cookie    – require Cookie "session=abc" (403 otherwise)
 ///   forbidden – always 403
 ///   hang      – accepts the request and never answers (no headers)
+///   plain     – all zeros instead of the position pattern (as fast as the connection allows, for speed measurements)
 /// /redirect?to=URL – 302 to URL;   /missing – 404
 /// /auth/{size} – like /file/{size} but needs Basic "user:pass" (401 otherwise)
 /// /stall.html – 200 text/html with a Content-Length, a few bytes of body and then silence (a server that stops mid-body)
@@ -256,7 +257,8 @@ public sealed class TestServer : IDisposable
         await Write(s, sb.ToString());
 
         var dropAfter = modes.Contains("drop") && count <= 6 ? 256 * 1024 : long.MaxValue;
-        var buf = new byte[64 * 1024];
+        var plain = modes.Contains("plain");
+        var buf = new byte[plain ? 1024 * 1024 : 64 * 1024];
         long sent = 0;
         var active = Interlocked.Increment(ref _activeBodies);
         for (int seen; (seen = Volatile.Read(ref _maxConcurrent)) < active && Interlocked.CompareExchange(ref _maxConcurrent, active, seen) != seen;) { }
@@ -265,7 +267,7 @@ public sealed class TestServer : IDisposable
         for (var pos = from; pos <= to;)
         {
             var n = (int)Math.Min(buf.Length, to - pos + 1);
-            for (var k = 0; k < n; k++) buf[k] = ByteAt(pos + k, seed);
+            if (!plain) for (var k = 0; k < n; k++) buf[k] = ByteAt(pos + k, seed);
             if (sent + n > dropAfter)
             {
                 await s.WriteAsync(buf.AsMemory(0, (int)(dropAfter - sent)));

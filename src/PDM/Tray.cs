@@ -14,6 +14,7 @@ internal sealed class Tray : IDisposable
     private Action? _balloonAction;
     private bool _isActive;
     private string _text = "PDM";
+    private DateTime _changed;
 
     public Tray(PdmApp app)
     {
@@ -71,16 +72,21 @@ internal sealed class Tray : IDisposable
     /// <summary>Called by the main window's timer.</summary>
     public void Update(int active, string speed)
     {
+        // Every change is a call into the taskbar, which may be slow to answer on a busy PC: at most every 3 s.
         var isActive = active > 0;
+        var now = DateTime.UtcNow;
+        if (isActive == _isActive && now - _changed < TimeSpan.FromSeconds(3)) return;
+        var text = isActive ? $"PDM — {active} · {speed}" : "PDM";
+        if (text.Length > 63) text = text[..63];
         if (isActive != _isActive)
         {
             _isActive = isActive;
             _icon.Icon = isActive ? _active : _idle;
         }
-        var text = isActive ? $"PDM — {active} · {speed}" : "PDM";
-        if (text.Length > 63) text = text[..63];
-        if (text != _text) { _text = text; _icon.Text = text; } // each set is a call into the shell
-
+        if (text == _text) return;
+        _text = text;
+        _icon.Text = text;
+        _changed = now;
     }
 
     public void Dispose()
