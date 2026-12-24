@@ -10,8 +10,8 @@ namespace PDM.Core.Relay;
 /// site is blocked by the provider, does not serve this country, or made the link for the address of the browser's VPN. Once
 /// PDM's own connection has worked, or the browser's, the download stays with it.
 /// </summary>
-/// <param name="expected">Content type the browser saw, if known.</param>
-public sealed class RouteHandler(RelayRoute route, HttpMessageHandler own, HttpMessageHandler browser, string? expected) : HttpMessageHandler
+/// <param name="expectsFile">A web page counts as a refusal.</param>
+public sealed class RouteHandler(RelayRoute route, HttpMessageHandler own, HttpMessageHandler browser, bool expectsFile) : HttpMessageHandler
 {
     private readonly HttpMessageInvoker _own = new(own), _browser = new(browser);
     private volatile bool _ownWorks;
@@ -79,13 +79,10 @@ public sealed class RouteHandler(RelayRoute route, HttpMessageHandler own, HttpM
         return await HttpDownloader.LimitHeadersAsync(t => _browser.SendAsync(request, t), ct).ConfigureAwait(false);
     }
 
-    /// <summary>The site does not give PDM the file: it says so, or sends a web page where the browser saw something else.</summary>
+    /// <summary>The site does not give PDM the file: it says so, or sends a web page in its place.</summary>
     private bool IsRefusal(HttpResponseMessage answer) =>
         answer.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.Gone or HttpStatusCode.UnavailableForLegalReasons
-        || IsPage(answer.Content.Headers.ContentType?.MediaType) && !string.IsNullOrEmpty(expected) && !IsPage(expected);
-
-    private static bool IsPage(string? type) =>
-        type != null && (type.StartsWith("text/html", StringComparison.OrdinalIgnoreCase) || type.StartsWith("application/xhtml", StringComparison.OrdinalIgnoreCase));
+        || expectsFile && HttpDownloader.IsPage(answer);
 
     protected override void Dispose(bool disposing)
     {

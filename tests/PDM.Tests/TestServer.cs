@@ -28,6 +28,8 @@ namespace PDM.Tests;
 ///   vpn       – 403 unless the request came through the FakeBrowser or a real one that uses this server as its proxy
 ///               (a site that does not serve this address)
 ///   vpnpage   – the same, but a web page with status 200 instead of the 403
+///   expires   – a web page with status 200 from the 5th request on (a link that is valid for a short time)
+///   html      – calls the file "text/html"
 ///   two       – sends to two connections at a time; hangs up on any other without an answer
 ///   twohang   – the same, but the others wait for an answer that never comes
 ///   plain     – all zeros instead of the position pattern (as fast as the connection allows, for speed measurements)
@@ -280,7 +282,7 @@ public sealed class TestServer : IDisposable
         var etag = modes.Contains("etag2") ? "\"v2\"" : "\"v1\"";
 
         var viaBrowser = viaProxy || headers.ContainsKey("x-via");
-        if (modes.Contains("vpnpage") && !viaBrowser)
+        if (modes.Contains("vpnpage") && !viaBrowser || modes.Contains("expires") && count > 4)
         {
             await Write(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 9\r\n\r\n<p>no</p>");
             return true;
@@ -320,7 +322,7 @@ public sealed class TestServer : IDisposable
 
         var sb = new StringBuilder();
         sb.Append(partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n");
-        sb.Append("Content-Type: application/octet-stream\r\n");
+        sb.Append($"Content-Type: {(modes.Contains("html") ? "text/html" : "application/octet-stream")}\r\n");
         if (!modes.Contains("noetag")) sb.Append($"ETag: {etag}\r\n");
         if (!modes.Contains("norange") && !modes.Contains("chunked")) sb.Append("Accept-Ranges: bytes\r\n");
         if (modes.Contains("name")) sb.Append("Content-Disposition: attachment; filename=\"fallback.bin\"; filename*=UTF-8''na%C3%AFve%20caf%C3%A9%20%C3%BC%C3%9F.bin\r\n");

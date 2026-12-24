@@ -93,6 +93,7 @@ internal static partial class Program
         await RunAsync("3 Pause + resume (new engine instance) continues, hash OK", TestPauseResume);
         await RunAsync("3b Resume after server file changed → restarts from zero", TestChangedOnResume);
         await RunAsync("3c Resume when the server dropped its ETag (same size, new bytes) → restarts, no mix", TestEtagGoneOnResume);
+        await RunAsync("3d A web page in place of the file: says so, saves nothing, keeps what is there", TestPageInstead);
         await RunAsync("7a Connection drops → retries, hash OK", TestDrops);
         await RunAsync("7b 429 + Retry-After → waits and succeeds", Test429);
         await RunAsync("7c 404 → fails with HTTP 404", Test404);
@@ -131,6 +132,8 @@ internal static partial class Program
         await RunAsync("Browser route: used only when PDM's own connection cannot get the file and the browser can", Relayed(TestRelayRules));
         await RunAsync("Browser route: extension reloaded → goes on; browser closed → says so and continues later", Relayed(TestRelayBrowserLeaves));
         await RunAsync("Browser route: the list asks for the browser, waits for it, goes on when it is back, lets it go; the setting", Relayed(TestRelayManager));
+        await RunAsync("Browser route: chosen for one download, before, during and after it; setting changed while one waits", Relayed(TestRelayChoice));
+        await RunAsync("Browser route: link check and site grabber", Relayed(TestRelayWindows));
         await RunAsync("Browser route: local proxy for yt-dlp (http, https, POST, chunked; password needed)", Relayed(TestRelayProxy));
         await RunAsync("Browser route: videos of a blocked site and videos refused for this address", Relayed(TestRelayVideo));
         await RunAsync("Tool job: no child processes, limit reads back, closing it ends the tool", TestToolJob);
@@ -1078,6 +1081,47 @@ internal static partial class Program
         var (o, p, _) = await Download(job.Url.AbsoluteUri, 4, job);
         Assert(o.Completed, "completed: " + o);
         Eq(TestServer.ExpectedSha(size, 2), Sha(p), "new content, not a mix");
+    }
+
+    /// <summary>A login, an expired link or a notice of the provider comes with status 200, as if it were the file.</summary>
+    private static async Task TestPageInstead()
+    {
+        async Task<string?> Get(string path, string? type = null)
+        {
+            var (outcome, file, _) = await Download("", 4, new DownloadJob { Url = new Uri(_srv.Base + path), ExpectedType = type });
+            Assert(outcome.Completed == File.Exists(file), "saved only when it is the file");
+            return outcome.Completed ? new FileInfo(file).Length.ToString() : outcome.ErrorCode;
+        }
+        Eq("page", await Get("/file/200000?mode=vpnpage", "application/zip"), "the browser saw a file");
+        Eq("page", await Get("/file/200000/setup.zip?mode=vpnpage"), "the address is that of a file");
+        Eq("9", await Get("/file/200000?mode=vpnpage"), "nothing says that it is wrong");
+        Eq("9", await Get("/file/200000/setup.zip?mode=vpnpage", "text/html"), "the browser saw a page, too");
+        Eq("200000", await Get("/file/200000/setup.zip?mode=html,name"), "a file offered for saving, whatever the server calls it");
+        Eq("page", await Get("/file/200000/setup.zip?mode=html"), "without that nobody can tell");
+
+        // The link expires in the middle: what is there stays, and goes on with a new link.
+        const long size = 8L * 1024 * 1024;
+        var job = new DownloadJob { Url = new Uri($"{_srv.Base}/file/{size}?mode=drop,expires") };
+        var (o, path, dl) = await Download("", 4, job);
+        Eq("page", o.ErrorCode, "expired: " + o);
+        var there = dl.SnapshotSegments();
+        var had = there.Sum(s => s.Position - s.Start);
+        Assert(had is > 0 and < size && File.Exists(path), $"{had} bytes are there");
+        DownloadJob Again(string final, string url) => new()
+        {
+            Url = new Uri(_srv.Base + url), FinalUrl = new Uri(_srv.Base + final), ExpectedType = "application/octet-stream", TempPath = path,
+            TotalBytes = size, SupportsRanges = true, ETag = job.ETag, Segments = there.Select(s => new SegmentState { Start = s.Start, End = s.End, Position = s.Position }).ToList(),
+        };
+        var stamp = File.GetLastWriteTimeUtc(path);
+        (o, _, dl) = await Download("", 4, Again($"/file/{size}?mode=drop,expires", $"/file/{size}?mode=drop,expires"));
+        Eq("page", o.ErrorCode, "still expired: " + o);
+        Eq(stamp, File.GetLastWriteTimeUtc(path), "nothing was written");
+        // The address behind the redirect has expired, the original one is fine.
+        var before = _srv.BytesServed;
+        (o, _, _) = await Download("", 4, Again($"/file/{size}?mode=drop,expires", $"/file/{size}"));
+        Assert(o.Completed, "asked the original address: " + o);
+        Eq(TestServer.ExpectedSha(size), Sha(path), "sha256");
+        Assert(_srv.BytesServed - before <= size - had + 2 * 1024 * 1024, "without starting over");
     }
 
     private static async Task TestEtagGoneOnResume()

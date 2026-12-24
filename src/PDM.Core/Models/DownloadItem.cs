@@ -150,6 +150,10 @@ public sealed class DownloadItem : INotifyPropertyChanged
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool ViaBrowser { get => _viaBrowser; set => Set(ref _viaBrowser, value); }
 
+    /// <summary>The user wants this one to go through the browser, whether PDM could get it itself or not.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool BrowserOnly { get; set; }
+
     public VideoOptions? Video { get; set; }
 
     /// <summary>Expected SHA-256 given by the user; checked after completion when set.</summary>

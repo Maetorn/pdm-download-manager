@@ -16,6 +16,8 @@ public enum DownloadErrorKind
     Network,
     /// <summary>Has to go through the browser, and the browser is not connected.</summary>
     Browser,
+    /// <summary>The site sends a web page in place of the file.</summary>
+    WebPage,
     HttpStatus,
     DiskFull,
     ContentChanged,
@@ -42,6 +44,7 @@ public sealed record DownloadOutcome(bool Completed, bool Cancelled, DownloadErr
         DownloadErrorKind.RangeUnsupported => "norange",
         DownloadErrorKind.Network => "network",
         DownloadErrorKind.Browser => "browser",
+        DownloadErrorKind.WebPage => "page",
         DownloadErrorKind.FileSystem => "fs",
         DownloadErrorKind.Video => Detail ?? "unknown:",
         _ => "unknown:" + (Detail ?? ""),
@@ -57,6 +60,8 @@ public sealed class ProbeInfo
     public bool SupportsRanges { get; init; }
     public string? FileName { get; init; }
     public string? ContentType { get; init; }
+    /// <summary>A web page, and not something the server offers for saving (some call everything "text/html").</summary>
+    public bool IsPage { get; init; }
     public string? ETag { get; init; }
     public string? LastModified { get; init; }
 }
@@ -70,8 +75,10 @@ public sealed class DownloadJob
     public CookieContainer? Cookies { get; init; }
     /// <summary>The browser that can fetch the file when PDM's own connection cannot; null = own connection only.</summary>
     public RelayRoute? Route { get; init; }
-    /// <summary>Content type the browser saw, if known.</summary>
+    /// <summary>Content type the browser saw, or PDM the last time, if known.</summary>
     public string? ExpectedType { get; init; }
+    /// <summary>A web page cannot be what is wanted: something else came before, or the address ends like that of a file.</summary>
+    public bool ExpectsFile => string.IsNullOrEmpty(ExpectedType) ? FileCategories.Of(Url.AbsolutePath) != FileCategory.Other : !HttpDownloader.IsPage(ExpectedType);
 
     // Resume state (empty for a fresh download).
     public string? TempPath { get; set; }
@@ -150,6 +157,7 @@ public sealed class HttpDownloader
     private bool _rangesOk;
     private long _total = -1;
     private Uri _requestUrl = null!;
+    private bool _expectsFile;
     private volatile int _targetConnections;
     private int _activeWorkers;
     private int _waitingToRetry;
@@ -174,6 +182,7 @@ public sealed class HttpDownloader
     public HttpDownloader(DownloadJob job, EngineOptions options, params SpeedLimiter[] limiters)
     {
         _job = job;
+        _expectsFile = job.ExpectsFile;
         _options = options;
         _limiters = limiters;
         _targetConnections = Math.Clamp(options.Connections, 1, 16);
@@ -239,14 +248,13 @@ public sealed class HttpDownloader
         GentleMode.ApplyTo(file);
     }
 
-    public static HttpClient CreateClient(CookieContainer? cookies) => ClientFor(OwnConnection(cookies, TimeSpan.FromSeconds(20)));
-
-    private static HttpClient CreateClient(DownloadJob job)
+    /// <summary>PDM's own connection; with a route, the browser can take its place.</summary>
+    /// <param name="expectsFile">A web page counts as a refusal.</param>
+    public static HttpClient CreateClient(CookieContainer? cookies, RelayRoute? route = null, bool expectsFile = false)
     {
-        if (job.Route is not { } route) return CreateClient(job.Cookies);
         // A blocked site often just does not answer: with a browser that can take over there is no point in waiting long.
-        var own = OwnConnection(job.Cookies, TimeSpan.FromSeconds(route.MayTakeOver ? 8 : 20));
-        return ClientFor(new RouteHandler(route, own, new RelayHandler(route, job.Cookies), job.ExpectedType));
+        var own = OwnConnection(cookies, TimeSpan.FromSeconds(route is { MayTakeOver: true } ? 8 : 20));
+        return ClientFor(route == null ? own : new RouteHandler(route, own, new RelayHandler(route, cookies), expectsFile));
     }
 
     private static HttpClient ClientFor(HttpMessageHandler handler) => new(handler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
@@ -300,16 +308,33 @@ public sealed class HttpDownloader
         return req;
     }
 
-    /// <summary>Sends a 1-byte range request to learn name, size and range support without downloading.</summary>
+    /// <summary>
+    /// Sends a 1-byte range request to learn name, size and range support without downloading. Gives up after 20 seconds,
+    /// or 30 when the browser may take over. Waiting for a browser that has to be there first is no part of that.
+    /// </summary>
     public static async Task<ProbeInfo> ProbeAsync(DownloadJob job, CancellationToken ct)
     {
-        using var client = CreateClient(job);
+        if (job.Route is { InUse: true } route) await route.WaitAsync(ct).ConfigureAwait(false);
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(TimeSpan.FromSeconds(job.Route is { MayTakeOver: true } ? 30 : 20));
+        using var client = CreateClient(job.Cookies, job.Route, job.ExpectsFile);
         var d = new HttpDownloader(job, new EngineOptions()) { _client = client };
         using var req = d.BuildRequest(job.Url, 0, 0);
-        using var resp = await d.SendForHeadersAsync(req, ct).ConfigureAwait(false);
-        if ((int)resp.StatusCode >= 400) throw new HttpRequestException($"HTTP {(int)resp.StatusCode}", null, resp.StatusCode);
-        return Describe(resp, job.Url);
+        try
+        {
+            using var resp = await d.SendForHeadersAsync(req, limit.Token).ConfigureAwait(false);
+            if ((int)resp.StatusCode >= 400) throw new HttpRequestException($"HTTP {(int)resp.StatusCode}", null, resp.StatusCode);
+            return Describe(resp, job.Url);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new TimeoutException("no answer in time"); }
     }
+
+    internal static bool IsPage(string? type) =>
+        type != null && (type.StartsWith("text/html", StringComparison.OrdinalIgnoreCase) || type.StartsWith("application/xhtml", StringComparison.OrdinalIgnoreCase));
+
+    /// <inheritdoc cref="ProbeInfo.IsPage"/>
+    internal static bool IsPage(HttpResponseMessage answer) =>
+        IsPage(answer.Content.Headers.ContentType?.MediaType) && !answer.Content.Headers.Contains("Content-Disposition");
 
     private static ProbeInfo Describe(HttpResponseMessage resp, Uri requested)
     {
@@ -336,6 +361,7 @@ public sealed class HttpDownloader
             SupportsRanges = ranges && total > 0 && !encoded,
             FileName = FileNames.FromContentDisposition(cd),
             ContentType = resp.Content.Headers.ContentType?.MediaType,
+            IsPage = IsPage(resp),
             ETag = resp.Headers.ETag?.ToString(),
             LastModified = resp.Content.Headers.LastModified?.ToString("R"),
         };
@@ -348,7 +374,7 @@ public sealed class HttpDownloader
         var workers = new List<Task>();
         try
         {
-            _client = CreateClient(_job);
+            _client = CreateClient(_job.Cookies, _job.Route, _job.ExpectsFile);
             _requestUrl = _job.FinalUrl ?? _job.Url;
 
             HttpResponseMessage? firstResponse = null;
@@ -488,14 +514,15 @@ public sealed class HttpDownloader
             }
             using (resp)
             {
-                if ((int)resp.StatusCode >= 400 && _requestUrl != _job.Url)
+                var info = Describe(resp, _requestUrl);
+                if ((info.StatusCode >= 400 || info.IsPage && _expectsFile) && _requestUrl != _job.Url)
                 {
                     // The redirect target may have expired; ask the original URL again.
                     _requestUrl = _job.Url;
                     return await TryResumeAsync(ct).ConfigureAwait(false);
                 }
                 ThrowForStatus(resp, firstRequest: true);
-                var info = Describe(resp, _requestUrl);
+                ThrowForPage(resp);
                 // On resume a validator that disappeared also counts as a change: a server that stops sending the
                 // ETag may be serving different bytes of the same size, and old and new parts must never be mixed.
                 if (!info.SupportsRanges || info.TotalBytes != _job.TotalBytes
@@ -635,6 +662,8 @@ public sealed class HttpDownloader
         {
             ThrowForStatus(resp, firstRequest: true);
             var info = Describe(resp, _job.Url);
+            ThrowForPage(resp);
+            _expectsFile |= !info.IsPage;
             _requestUrl = info.FinalUrl;
             _job.FinalUrl = info.FinalUrl;
             Probed?.Invoke(info);
@@ -945,6 +974,7 @@ public sealed class HttpDownloader
     private void ValidateSegmentResponse(HttpResponseMessage resp, long pos)
     {
         ThrowForStatus(resp, firstRequest: false);
+        ThrowForPage(resp); // the link has expired in the middle of the download
         if (resp.StatusCode == HttpStatusCode.PartialContent)
         {
             var cr = resp.Content.Headers.ContentRange;
@@ -974,6 +1004,13 @@ public sealed class HttpDownloader
             throw new RetryableException($"HTTP {code}", TimeSpan.FromSeconds(3), throttled: true, status: code);
         }
         throw new FatalException(DownloadOutcome.Fail(DownloadErrorKind.HttpStatus, code));
+    }
+
+    /// <summary>The site does not give the file, but says so with a page: a login, an expired link, a notice of the provider.
+    /// Saved under the file's name it would only look like a download, and what is there already would be lost.</summary>
+    private void ThrowForPage(HttpResponseMessage resp)
+    {
+        if (_expectsFile && IsPage(resp)) throw new FatalException(DownloadOutcome.Fail(DownloadErrorKind.WebPage));
     }
 
     private static bool IsRetryableStatus(HttpStatusCode status) =>

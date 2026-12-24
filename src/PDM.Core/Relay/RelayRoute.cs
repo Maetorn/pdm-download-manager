@@ -8,7 +8,7 @@ namespace PDM.Core.Relay;
 /// them: what the browser found out has to be fetched by the browser, too.
 /// </summary>
 /// <param name="client">The browser that handed the job over; null when it was added in PDM (any connected one is right then).</param>
-/// <param name="always">The user wants every download to go through the browser.</param>
+/// <param name="always">The user wants this download, or every one, to go through the browser.</param>
 /// <param name="neededBefore">PDM could not reach the site itself when the job ran the last time.</param>
 public sealed class RelayRoute(RelayHub hub, string? client, bool always = false, bool neededBefore = false)
 {
@@ -34,6 +34,8 @@ public sealed class RelayRoute(RelayHub hub, string? client, bool always = false
     public bool IsConnected => hub.Find(_client) != null;
     /// <summary>Nothing happens because the browser is not there.</summary>
     public bool IsWaiting => Volatile.Read(ref _waiting) > 0;
+    /// <summary><see cref="IsWaiting"/> has changed. Called on any thread.</summary>
+    public Action<bool>? WaitingChanged { get; set; }
     /// <summary>The browser may take over when PDM's own connection fails.</summary>
     public bool MayTakeOver => !_inUse && (_client != null || IsConnected);
 
@@ -44,7 +46,12 @@ public sealed class RelayRoute(RelayHub hub, string? client, bool always = false
         if (neededBefore && IsConnected) Use();
     }
 
-    public void Use() => _inUse = true;
+    /// <summary>Everything through the browser from now on, and always through the same one.</summary>
+    public void Use()
+    {
+        _client ??= hub.Find(null)?.Client;
+        _inUse = true;
+    }
 
     /// <summary>The browser did no better.</summary>
     public void GiveBack() => _inUse = _always;
@@ -76,15 +83,15 @@ public sealed class RelayRoute(RelayHub hub, string? client, bool always = false
     /// <summary>The browser; throws <see cref="BrowserGoneException"/> when it does not come.</summary>
     public async Task<RelaySession> WaitAsync(CancellationToken ct)
     {
-        if (hub.Find(_client) is { } there) return there;
-        Interlocked.Increment(ref _waiting);
-        try
+        var session = hub.Find(_client);
+        if (session == null)
         {
-            var session = await hub.WaitAsync(_client, Patience, ct).ConfigureAwait(false) ?? throw new BrowserGoneException();
-            if (_client != null) _client = session.Client;
-            return session;
+            if (Interlocked.Increment(ref _waiting) == 1) WaitingChanged?.Invoke(true);
+            try { session = await hub.WaitAsync(_client, Patience, ct).ConfigureAwait(false) ?? throw new BrowserGoneException(); }
+            finally { if (Interlocked.Decrement(ref _waiting) == 0) WaitingChanged?.Invoke(false); }
         }
-        finally { Interlocked.Decrement(ref _waiting); }
+        if (_inUse || _client != null) _client = session.Client;
+        return session;
     }
 
     /// <summary>One request through the browser. When it goes away just then (its extension was reloaded), asks again.</summary>

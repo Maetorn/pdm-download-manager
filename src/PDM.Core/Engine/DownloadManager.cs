@@ -25,7 +25,8 @@ public sealed class DownloadManager : IDisposable
         public long LastBytes;
         public DateTime LastTick = DateTime.UtcNow;
         public double Speed;
-        public bool RestartRequested;
+        /// <summary>Stopped only to start again at once; from zero, or with what is there.</summary>
+        public bool StartAgain, FromZero;
         /// <summary>This download's own limit (the global one applies as well).</summary>
         public readonly SpeedLimiter Limiter = new();
     }
@@ -82,9 +83,18 @@ public sealed class DownloadManager : IDisposable
     {
         Settings = settings;
         GlobalLimiter.BytesPerSecond = settings.SpeedLimitKBps * 1024L;
+        if (_browserRoute != settings.BrowserRoute)
+        {
+            _browserRoute = settings.BrowserRoute;
+            // What waits for the browser tries again under the new rule.
+            foreach (var r in _running.Values.Where(r => r.Route?.IsWaiting == true).ToList()) StartAgain(r);
+            foreach (var item in Items.Where(WaitsForBrowser).ToList()) Resume(item);
+        }
         Pump();
         UpdateGentleMode();
     }
+
+    private BrowserRoute _browserRoute;
 
     /// <summary>Low priority exactly while something downloads (setting "keep the PC responsive"). Switched on before a
     /// download opens its file, because the disk priority is set on the open file.</summary>
@@ -285,7 +295,7 @@ public sealed class DownloadManager : IDisposable
 
     public void Pause(DownloadItem item)
     {
-        if (_running.TryGetValue(item.Id, out var r)) r.Cts.Cancel();
+        if (_running.TryGetValue(item.Id, out var r)) Stop(r);
         else if (item.Status is DownloadStatus.Queued || WaitsForBrowser(item)) item.Status = DownloadStatus.Paused;
         item.RetryAt = null; // the user stopped it: no automatic retry
         MarkDirty();
@@ -362,8 +372,36 @@ public sealed class DownloadManager : IDisposable
 
     /// <summary>The way into the internet for a job from this browser (null: added in PDM) under the current setting; null =
     /// PDM's own connection only.</summary>
-    public RelayRoute? RouteFor(string? browserId, bool neededBefore = false) =>
-        Settings.BrowserRoute == BrowserRoute.Never ? null : new RelayRoute(Browsers, browserId, Settings.BrowserRoute == BrowserRoute.Always, neededBefore);
+    public RelayRoute? RouteFor(string? browserId, bool neededBefore = false, bool browserOnly = false) =>
+        Settings.BrowserRoute == BrowserRoute.Never ? null : new RelayRoute(Browsers, browserId, browserOnly || Settings.BrowserRoute == BrowserRoute.Always, neededBefore);
+
+    /// <summary>The user's choice for one download: only through the browser, or as the setting says. A finished or failed one
+    /// starts again, a running one goes on over the new way.</summary>
+    public void SetBrowserOnly(DownloadItem item, bool on)
+    {
+        item.BrowserOnly = item.ViaBrowser = on;
+        MarkDirty();
+        if (_running.TryGetValue(item.Id, out var r))
+        {
+            r.Route = null; // what it has found out about the way no longer counts
+            StartAgain(r);
+        }
+        else if (on && item.Status == DownloadStatus.Completed) Restart(item);
+        else if (item.Status == DownloadStatus.Error) Resume(item);
+    }
+
+    /// <summary>Stops a running download and starts it again with what is there.</summary>
+    private static void StartAgain(Running run)
+    {
+        run.StartAgain = true;
+        run.Cts.Cancel();
+    }
+
+    private static void Stop(Running run)
+    {
+        run.StartAgain = false; // the user's last word counts
+        run.Cts.Cancel();
+    }
 
     /// <summary>Stopped only because the browser is closed: goes on by itself when it is back.</summary>
     public static bool WaitsForBrowser(DownloadItem item) => item.Status == DownloadStatus.Error && item.Error == "browser";
@@ -395,7 +433,8 @@ public sealed class DownloadManager : IDisposable
     /// </summary>
     public bool NeedsBrowser(string browserId)
     {
-        if (Settings.BrowserRoute == BrowserRoute.Never) return false;
+        // Always: it stays, so that links added in PDM find it, too.
+        if (Settings.BrowserRoute != BrowserRoute.Auto) return Settings.BrowserRoute == BrowserRoute.Always;
         if (_held.ContainsKey(browserId)) return true;
         foreach (var item in Items)
         {
@@ -408,8 +447,7 @@ public sealed class DownloadManager : IDisposable
     private bool MayNeedBrowser(DownloadItem item)
     {
         if (item.Status == DownloadStatus.Error) return WaitsForBrowser(item) || item.RetryAt != null && item.ViaBrowser;
-        return item.ViaBrowser || Settings.BrowserRoute == BrowserRoute.Always
-            || item.BrowserId != null && item.DownloadedBytes == 0; // had no turn yet: nobody knows whether PDM's own connection will do
+        return item.ViaBrowser || item.BrowserId != null && item.DownloadedBytes == 0; // no turn yet: nobody knows whether PDM's own connection will do
     }
 
     /// <summary>The answer to a browser that asks: should it connect now?</summary>
@@ -430,7 +468,7 @@ public sealed class DownloadManager : IDisposable
     {
         foreach (var item in Items.Where(i => i.Status == DownloadStatus.Queued || WaitsForBrowser(i))) item.Status = DownloadStatus.Paused;
         foreach (var item in Items) item.RetryAt = null; // stopped by the user: no automatic retry either
-        foreach (var r in _running.Values.ToList()) r.Cts.Cancel();
+        foreach (var r in _running.Values.ToList()) Stop(r);
         MarkDirty();
     }
 
@@ -449,7 +487,7 @@ public sealed class DownloadManager : IDisposable
     {
         foreach (var item in Items.Where(i => i.QueueId == queueId))
         {
-            if (_running.TryGetValue(item.Id, out var r)) r.Cts.Cancel();
+            if (_running.TryGetValue(item.Id, out var r)) Stop(r);
             else if (item.Status == DownloadStatus.Queued || WaitsForBrowser(item)) item.Status = DownloadStatus.Paused;
             item.RetryAt = null; // a stopped queue must not start again through an automatic retry
         }
@@ -482,8 +520,8 @@ public sealed class DownloadManager : IDisposable
     {
         if (_running.TryGetValue(item.Id, out var r))
         {
-            r.RestartRequested = true;
-            r.Cts.Cancel();
+            r.FromZero = true;
+            StartAgain(r);
             return;
         }
         ResetProgress(item);
@@ -512,7 +550,7 @@ public sealed class DownloadManager : IDisposable
     {
         if (!FileNames.IsHttpUrl(newUrl, out _)) throw new ArgumentException("Invalid link.");
         var wasRunning = _running.TryGetValue(item.Id, out var r);
-        if (wasRunning) r!.Cts.Cancel();
+        if (wasRunning) StartAgain(r!);
         item.Url = newUrl.Trim();
         item.FinalUrl = null;
         if (referrer != null) item.Referrer = referrer;
@@ -619,7 +657,7 @@ public sealed class DownloadManager : IDisposable
         item.Status = DownloadStatus.Connecting;
         item.Error = null;
         item.StatusDetail = null;
-        var run = new Running { Item = item, Cts = new CancellationTokenSource(), LastBytes = item.DownloadedBytes, Route = RouteFor(item.BrowserId, item.ViaBrowser) };
+        var run = new Running { Item = item, Cts = new CancellationTokenSource(), LastBytes = item.DownloadedBytes, Route = RouteFor(item.BrowserId, item.ViaBrowser, item.BrowserOnly) };
         run.Limiter.BytesPerSecond = item.SpeedLimitKBps * 1024L;
         item.RetryAt = null;
         lock (_running) _running[item.Id] = run;
@@ -704,7 +742,7 @@ public sealed class DownloadManager : IDisposable
         {
             item.TotalBytes = info.TotalBytes;
             item.SupportsResume = info.SupportsRanges && info.StatusCode == 206;
-            item.ContentType = info.ContentType;
+            item.ContentType = info.ContentType ?? item.ContentType;
             item.ETag = info.ETag;
             item.LastModified = info.LastModified;
             item.FinalUrl = info.FinalUrl.AbsoluteUri;
@@ -878,9 +916,9 @@ public sealed class DownloadManager : IDisposable
         }
         else if (outcome.Cancelled)
         {
-            if (run.RestartRequested)
+            if (run.StartAgain)
             {
-                ResetProgress(item);
+                if (run.FromZero) ResetProgress(item);
                 item.Status = DownloadStatus.Queued;
                 Launch(item);
             }
