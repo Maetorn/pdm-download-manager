@@ -36,7 +36,8 @@ internal sealed class RealBrowser : IDisposable
             "--disable-extensions-except=" + extension, "--load-extension=" + extension,
             "--proxy-server=" + proxy, "--proxy-bypass-list=<-loopback>", "--ignore-certificate-errors",
         }) psi.ArgumentList.Add(a);
-        if (!OperatingSystem.IsWindows()) psi.ArgumentList.Add("--no-sandbox"); // as root in a container
+        // As administrator (build servers) the browser would start itself anew with fewer rights; as root (containers) it has no sandbox.
+        psi.ArgumentList.Add(OperatingSystem.IsWindows() ? "--do-not-de-elevate" : "--no-sandbox");
         psi.ArgumentList.Add("about:blank");
         var process = Process.Start(psi)!;
         process.OutputDataReceived += (_, _) => { };
@@ -131,6 +132,10 @@ internal sealed class RealBrowser : IDisposable
         (await CallAsync("Target.getTargets")).GetProperty("targetInfos").EnumerateArray()
             .Where(t => t.GetProperty("type").GetString() == "service_worker" && t.GetProperty("url").GetString()!.StartsWith(ExtensionInfo.Origin, StringComparison.Ordinal))
             .Select(t => t.GetProperty("targetId").GetString()).FirstOrDefault();
+
+    /// <summary>All that is open in the browser, for a message.</summary>
+    public async Task<string> TargetsAsync() =>
+        string.Join(", ", (await CallAsync("Target.getTargets")).GetProperty("targetInfos").EnumerateArray().Select(t => t.GetProperty("type") + " " + t.GetProperty("url")));
 
     /// <summary>The browser has put the extension's background script to sleep.</summary>
     public async Task<bool> IsAsleepAsync() => await FindBackgroundAsync() == null;

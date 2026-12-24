@@ -80,23 +80,17 @@ internal static partial class Program
     private static RealBrowser _browser = null!;
     private static BrowserBridge _bridge = null!;
     private static PdmForBrowser _pdm = null!;
+    private static string _keptFolder = "";
 
     private static async Task RunBrowserTestsAsync(string exe, string? hostExe)
     {
         var folder = Directory.CreateDirectory(Path.Combine(_work, "browser")).FullName;
-        var profile = Directory.CreateDirectory(Path.Combine(folder, "profile")).FullName;
-        Directory.CreateDirectory(Path.Combine(profile, "Default"));
-        var saved = Directory.CreateDirectory(Path.Combine(folder, "saved by the browser")).FullName;
-        File.WriteAllText(Path.Combine(profile, "Default", "Preferences"), JsonSerializer.Serialize(new
-        {
-            download = new { default_directory = saved, prompt_for_download = false },
-            extensions = new { ui = new { developer_mode = true } }, // like the user's: without it the extension does not come back when it reloads itself
-        }));
+        (var profile, _keptFolder) = NewProfile(folder);
         _pdm = new PdmForBrowser(Path.Combine(folder, "saved by PDM"));
         using var bridge = _bridge = new BrowserBridge(profile, hostExe, (r, c, ct) => _pdm.HandleAsync(r, c, ct));
         using var browser = _browser = await RealBrowser.StartAsync(exe, profile, Path.Combine(RepoRoot()!, "extension", "opera"), _srv.Base);
         var hello = await Until(() => _pdm.Client != null, 20);
-        await RunAsync("Real browser: starts with PDM's extension, which says hello and gives its id", () => { Assert(hello, "PDM heard: " + _pdm.AllHeard); return Task.CompletedTask; });
+        await RunAsync("Real browser: starts with PDM's extension, which says hello and gives its id", async () => Assert(hello, $"PDM heard: {_pdm.AllHeard}; running in the browser: {await _browser.TargetsAsync()}"));
 
         await RunAsync("Real browser: click on a file of a site only the browser reaches → PDM takes it over and downloads it through the browser", Relayed(TestBrowserHandOver));
         await RunAsync("Real browser: a site refuses PDM's address → through the browser; PDM gets it itself → the browser is let go", Relayed(TestBrowserOnlyWhenNeeded));
@@ -106,10 +100,35 @@ internal static partial class Program
         await RunAsync("Real browser: yt-dlp's way: PDM's local proxy, then the browser", Relayed(TestBrowserProxy));
         await RunAsync("Real browser: PDM does not want the connection → the extension does not try again", Relayed(TestBrowserRefused));
         await RunAsync("Real browser: stops with PDM: cancelled requests, a reader that does not read", Relayed(TestBrowserFlow));
-        await RunAsync("Real browser: PDM closed and started again → the extension comes back by itself", Relayed(TestBrowserComesBack));
+        await RunAsync("Real browser: PDM closed → the browser downloads files itself; started again → the extension comes back by itself", Relayed(TestBrowserComesBack));
         await RunAsync("Real browser: speed through the browser", Relayed(TestBrowserSpeed));
         await RunAsync("Real browser: an idle connection stays as long as PDM needs it; afterwards the extension falls asleep", Relayed(TestBrowserIdle));
         _pdm.Dispose();
+    }
+
+    /// <summary>Settings for a new browser, and the folder where it puts what it downloads itself.</summary>
+    private static (string Profile, string Kept) NewProfile(string folder)
+    {
+        var profile = Directory.CreateDirectory(Path.Combine(folder, "profile")).FullName;
+        Directory.CreateDirectory(Path.Combine(profile, "Default"));
+        var kept = Directory.CreateDirectory(Path.Combine(folder, "saved by the browser")).FullName;
+        File.WriteAllText(Path.Combine(profile, "Default", "Preferences"), JsonSerializer.Serialize(new
+        {
+            download = new { default_directory = kept, prompt_for_download = false },
+            extensions = new { ui = new { developer_mode = true } }, // like the user's: without it the extension does not come back when it reloads itself
+        }));
+        return (profile, kept);
+    }
+
+    private static string KeptByBrowser() => string.Join(", ", Directory.GetFiles(_keptFolder).Select(Path.GetFileName));
+
+    /// <summary>The browser has downloaded a file itself.</summary>
+    private static async Task KeptAsync(string name, int size)
+    {
+        var file = Path.Combine(_keptFolder, name);
+        Assert(await Until(() => File.Exists(file), 20), "the browser's downloads: " + KeptByBrowser());
+        Eq(TestServer.ExpectedSha(size), Sha(file), "sha256");
+        File.Delete(file);
     }
 
     /// <summary>A click with the mouse on a link in a page.</summary>
@@ -145,8 +164,7 @@ internal static partial class Program
         Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256");
         Eq("some name.zip", Path.GetFileName(item.FullPath), "name");
         Note("this browser calls itself " + item.BrowserId![..item.BrowserId!.IndexOf('-')]);
-        var left = Directory.GetFiles(Path.Combine(_work, "browser", "saved by the browser"));
-        Eq(0, left.Length, "the browser's own copy: " + string.Join(", ", left));
+        Eq("", KeptByBrowser(), "the browser's own copy");
     }
 
     private static async Task TestBrowserOnlyWhenNeeded()
@@ -357,6 +375,9 @@ internal static partial class Program
             var background = await _browser.BackgroundAsync() ?? throw new Exception("no background script");
             _bridge.Close(); // PDM is closed, without a goodbye
             Assert(await Until(() => _pdm.Browser == null), "gone");
+            var page = await _browser.OpenAsync($"{_srv.BaseLocalhost}/site/index.html");
+            await ClickAsync(page, "/file/3000000/kept.zip");
+            await KeptAsync("kept.zip", 3_000_000);
             var alarms = "";
             for (var i = 0; i < 50 && alarms.Length == 0; i++, await Task.Delay(100)) alarms = (await _browser.RunAsync(background, "chrome.alarms.getAll().then((a) => a.map((x) => x.name + ' in ' + Math.round((x.scheduledTime - Date.now()) / 1000) + ' s').join())")).GetString()!;
             Assert(alarms is "relay:0 in 30 s" or "relay:0 in 29 s", "asks again later: " + alarms);

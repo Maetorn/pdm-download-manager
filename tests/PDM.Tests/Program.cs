@@ -43,7 +43,8 @@ internal static partial class Program
         var sw = Stopwatch.StartNew();
         if (args.FirstOrDefault(a => a.StartsWith("--browser=", StringComparison.Ordinal)) is { } browser)
         {
-            await RunBrowserTestsAsync(browser["--browser=".Length..], hostExe);
+            var app = args.FirstOrDefault(a => a.StartsWith("--app=", StringComparison.Ordinal))?["--app=".Length..];
+            await (app != null ? RunAppTestsAsync(browser["--browser=".Length..], app) : RunBrowserTestsAsync(browser["--browser=".Length..], hostExe));
             return Finish(sw);
         }
         // ---- unit ----
