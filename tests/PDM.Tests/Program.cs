@@ -388,10 +388,11 @@ internal static partial class Program
         Assert(!f.GetProperty("background").TryGetProperty("service_worker", out _), "no service worker (Firefox)");
         Assert(!f.TryGetProperty("key", out _), "no Chromium key");
         string Join(JsonElement e, string name) => string.Join(",", e.GetProperty(name).EnumerateArray().Select(x => x.GetString()).Order(StringComparer.Ordinal));
-        // Downloads through the browser work in Chromium only (relay.js); Firefox must not ask for more than it needs.
-        string[] chromiumOnly = ["alarms", "declarativeNetRequestWithHostAccess"];
-        Eq(string.Join(",", Join(c, "permissions").Split(',').Except(chromiumOnly)), Join(f, "permissions"), "same permissions, but for those of relay.js");
-        Assert(chromiumOnly.All(p => Join(c, "permissions").Split(',').Contains(p)), "permissions of relay.js");
+        // Firefox must not ask for more than it needs: downloads through the browser (relay.js) work in Chromium only, and it
+        // gives open pages the new content script by itself.
+        string[] chromiumOnly = ["alarms", "declarativeNetRequestWithHostAccess", "scripting"];
+        Eq(string.Join(",", Join(c, "permissions").Split(',').Except(chromiumOnly)), Join(f, "permissions"), "same permissions, but for those only Chromium needs");
+        Assert(chromiumOnly.All(p => Join(c, "permissions").Split(',').Contains(p)), "permissions only Chromium needs");
         Eq(Join(c, "host_permissions"), Join(f, "host_permissions"), "same host permissions");
         Eq(c.GetProperty("content_scripts").GetRawText(), f.GetProperty("content_scripts").GetRawText(), "same content scripts");
         Eq(c.GetProperty("content_security_policy").GetRawText(), f.GetProperty("content_security_policy").GetRawText(), "same CSP");

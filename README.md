@@ -64,7 +64,9 @@ running and you are not working in one of its windows. While something downloads
 update is a large file. No account or token is needed.
 Check by hand: Settings → Updates → **Check now**.
 
-When PDM updates, it also updates the extension folder; the extension notices and reloads itself.
+When PDM updates, it also updates the extension folder. The extension notices when it next talks to PDM and reloads itself:
+when the browser starts, with the next download, or at once when you click the PDM icon in the browser. Pages that are
+open do not have to be loaded again.
 
 ## Browser extension (Opera, Chrome, Edge — Firefox below)
 

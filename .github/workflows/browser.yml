@@ -1,12 +1,13 @@
 # PDM with a real browser: Edge, which is part of the Windows runner, with PDM's extension in it and a local server that
 # plays the internet. First the extension with PDM's helper program, pipe and engine; then the finished program from setup
 # to uninstall, its windows operated from outside like a user does, and the updates from the newest release and to it.
+# Runs by hand, and on pushes to work branches; "main" only gets what has been tested there.
 name: browser
 
 on:
   workflow_dispatch:
   push:
-    branches-ignore: [ui-tour-results]
+    branches-ignore: [main, ui-tour-results]
     paths: ['src/**', 'extension/**', 'tests/**', 'build.ps1', '.github/workflows/browser.yml']
 
 permissions:

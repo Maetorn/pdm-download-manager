@@ -149,8 +149,8 @@ extension/firefox/manifest.json Firefox manifest (event page, add-on ID); other 
 
 tests/PDM.Tests/                Console test runner
   Program.cs                    The tests of engine, manager, video, bridge, security; RelayTests.cs: browser route
-  BrowserTests.cs               12 tests of the extension in a real browser (RealBrowser.cs starts and controls it)
-  AppTests.cs                   7 tests of the finished PDM.exe with a real browser (build servers only)
+  BrowserTests.cs               13 tests of the extension in a real browser (RealBrowser.cs starts and controls it)
+  AppTests.cs                   15 tests of the finished PDM.exe with a real browser (build servers only)
   TestServer.cs                 Local HTTP server that plays the internet
   FakeBrowser.cs, FakeYtDlp.cs  Stand-ins for the extension and for yt-dlp
   GentleBench.cs                Measures the priorities (§8)
@@ -292,7 +292,8 @@ Saves are atomic (temp file → `File.Replace` with `.bak`).
 - **Video button:** a small tab over videos (≥200×120), rendered in a closed shadow root. Only real (`isTrusted`)
   clicks count.
 - **Extension updates:** when PDM updates, it re-extracts the extension. The extension sees PDM's version in
-  replies and reloads itself (Firefox: the user approves the update of the signed `.xpi`).
+  replies and reloads itself (Firefox: the user approves the update of the signed `.xpi`). It then gives its new content
+  script to the pages that are open, whose video button would otherwise do nothing until they are loaded again.
 - **Native host registration:**
   - HKCU only: Chrome/Chromium keys (Opera reads these), the Edge key and the Mozilla key.
   - Each manifest allows only PDM's fixed extension ID (`dloanbeiidcfnnmdmgpcdhbkenjjangb`) or the Firefox
@@ -425,7 +426,7 @@ the browser that has it open often can. PDM has no VPN of its own; it lets the b
 ### 6.4 Extension permissions
 
 `downloads, nativeMessaging, contextMenus, cookies, storage, webRequest, tabs` plus `host_permissions: <all_urls>`; in
-Opera, Chrome and Edge also `declarativeNetRequestWithHostAccess` and `alarms`. Each is needed:
+Opera, Chrome and Edge also `declarativeNetRequestWithHostAccess`, `alarms` and `scripting`. Each is needed:
 
 | Permission | Why |
 | --- | --- |
@@ -436,6 +437,7 @@ Opera, Chrome and Edge also `declarativeNetRequestWithHostAccess` and `alarms`. 
 | `<all_urls>` | The content script runs on all pages for the video button; downloads through the browser can be on any site |
 | `declarativeNetRequestWithHostAccess` | Sets PDM's headers on the requests the extension makes for PDM, and only on those (by address, own extension, no tab) |
 | `alarms` | Finds PDM again after it was updated in the middle of a download through the browser |
+| `scripting` | After an update of the extension: gives pages that are open its new content script (`content.js`, nothing else) |
 
 There is no remote code and no `eval`. The extension makes network requests only when PDM asks for an address (§4.7), and
 PDM can only ask over a connection the extension opened itself, to the host it is allowed to talk to.
@@ -475,8 +477,8 @@ PDM can only ask over a connection the extension opened itself, to the host it i
   - downloads through the browser with a stand-in for the extension: when it takes over, waiting, coming back, flow control,
     cookies and redirects, yt-dlp's proxy.
   - On Linux 3 Windows-only tests fail and 9 are skipped; everything else runs.
-- **Tests with a real browser** (`--browser=<path of the browser>`): 12 tests of the extension in it, with PDM's engine at the
-  other end. They run with Edge on every change (`browser.yml`) and on Linux with any Chromium. With `--app=<PDM-Setup.exe>`
+- **Tests with a real browser** (`--browser=<path of the browser>`): 13 tests of the extension in it, with PDM's engine at the
+  other end. They run with Edge on every change of a work branch (`browser.yml`) and on Linux with any Chromium. With `--app=<PDM-Setup.exe>`
   13 more operate the finished program from outside, through Windows' interface for screen readers: setup, hand-over, window,
   download through the browser, cancelling twice, starting and closing PDM, setup again, uninstall with and without the
   settings. With `--published=<PDM-Setup.exe>` 2 more take the newest release to this version, during a download, and this

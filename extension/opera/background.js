@@ -437,8 +437,21 @@ function createMenus() {
 // When the browser or this extension starts, ask a running PDM once (does not start PDM): an update is picked up without a
 // download, and downloads that need this browser go on.
 const pingOnce = () => askPdm({ type: 'ping' }, 5000).catch(() => {});
-chrome.runtime.onInstalled.addListener(() => { createMenus(); updateIcon(); pingOnce(); });
+chrome.runtime.onInstalled.addListener(({ reason }) => {
+  createMenus(); updateIcon(); pingOnce();
+  if (reason === 'install' || reason === 'update') renewPages().catch(() => {});
+});
 chrome.runtime.onStartup.addListener(() => { createMenus(); updateIcon(); pingOnce(); });
+
+// Pages that are open when this extension is updated keep its old content script, which no longer reaches it: their video
+// button would do nothing until they are loaded again. So they get the new one. (Firefox does this by itself.)
+async function renewPages() {
+  if (IS_FIREFOX) return;
+  const { matches, js } = chrome.runtime.getManifest().content_scripts[0];
+  for (const tab of await chrome.tabs.query({ url: matches, discarded: false })) {
+    chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, files: js }).catch(() => {}); // e.g. an error page
+  }
+}
 
 // Asks one frame only (content scripts run in every frame).
 // Link lists of the "all links" page live in session storage (gone when the browser closes); keep the newest few

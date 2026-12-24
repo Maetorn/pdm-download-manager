@@ -75,7 +75,7 @@ internal static partial class Program
             (settings.AutoUpdate, settings.MinimizeToTray) = (true, true); // as a user has it
             Store.SaveSettings(settings);
             await RunAsync(from, () => TestAppTakesOver(Path.GetFullPath(published), () => StartBrowserAsync("second")));
-            await RunAsync(to, () => TestAppUpdate(Path.GetFullPath(published)));
+            await RunAsync(to, () => TestAppUpdate(Path.GetFullPath(published), () => StartBrowserAsync("third")));
             try
             {
                 StartApp("--uninstall");
@@ -459,21 +459,11 @@ internal static partial class Program
         Assert(await Until(() => AppProcesses().Length == 1 && !File.Exists(InstalledExe + ".old"), 20), "one PDM, without leftovers");
         Eq(IntPtr.Zero, FindWindowW(null, MainTitle), "no window");
         Assert(NativeHostRegistration.IsRegistered(), "registered with the browsers");
-    }
-
-    /// <summary>Waits until a script in the extension's background returns this.</summary>
-    private static async Task ExtensionSaysAsync(string expected, string script)
-    {
-        var said = "";
-        for (var end = DateTime.UtcNow.AddSeconds(20); said != expected && DateTime.UtcNow < end; await Task.Delay(200))
-            try
-            {
-                if (await _browser.BackgroundAsync() is not { } background) continue;
-                said = (await _browser.RunAsync(background, script)).ToString();
-                await _browser.DetachAsync(background);
-            }
-            catch (Exception ex) when (ex is not TimeoutException) { } // it is just being replaced
-        Eq(expected, said, "the extension: " + script);
+        Assert(await Until(() =>
+        {
+            try { return VersionOf(InstalledExe) == VersionIn(File.ReadAllText(ExtensionManifest)) + ".0"; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return false; } // just being replaced
+        }, 20), "the extension's files are of this version");
     }
 
     /// <summary>PDM's answer to the next click tells the extension that there are newer files; it loads them by itself.</summary>
@@ -501,14 +491,15 @@ internal static partial class Program
         await File.WriteAllTextAsync(ExtensionManifest, Regex.Replace(manifest, "(\"version\": *)\"[^\"]*\"", "$1\"0.0.1\""));
         await startBrowser();
         await ExtensionSaysAsync("1", "globalThis.first = 1");
-        await _browser.OpenAsync(ExtensionInfo.Origin + "popup.html"); // it asks PDM how things are
+        await OpenPopupAsync();
         await ExtensionSaysAsync(VersionIn(manifest) + " undefined 0.0.1", "chrome.storage.local.get('reloadTried').then((s) => [s.reloadTried, typeof first, chrome.runtime.getManifest().version].join(' '))");
-        const string path = "/file/6000000/across.zip?mode=cookie,crawl";
+        const int size = 10_000_000; // takes 15 seconds
+        var path = $"/file/{size}/across.zip?mode=cookie,crawl";
         var page = await OpenSiteAsync();
         _srv.ResetCounters();
         await ClickAsync(page, path);
         await PressAsync(AskWindow, "Download");
-        Assert(await Until(() => _srv.BytesServed > 1_000_000, 20), "the download runs");
+        Assert(await Until(() => _srv.BytesServed > 2_000_000, 40), "the download runs");
 
         // What the updater of the release does with the file it has downloaded and checked.
         using var before = AppProcesses().Single();
@@ -516,20 +507,25 @@ internal static partial class Program
         File.Copy(_setupExe, InstalledExe);
         StartApp("--wait-pid", before.Id.ToString(), "--updated", "--tray");
         StartApp("--exit");
+        Assert(await Until(() => before.HasExited, 30), "the old PDM has ended");
+        var sent = _srv.BytesServed;
         await ChangedAsync(before, 30);
         Eq(VersionOf(_setupExe), VersionOf(InstalledExe), "version");
 
         var item = await DownloadedAsync(_srv.BaseLocalhost + path);
-        Eq(TestServer.ExpectedSha(6_000_000), Sha(item.FullPath), "sha256");
-        Assert(_srv.BytesServed < 6_900_000, $"goes on where it was: {_srv.BytesServed} bytes sent in all");
+        Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256");
+        sent = _srv.BytesServed - sent;
+        Note($"the new PDM fetched the last {sent / 1000:N0} KB of the file's {size / 1000:N0}");
+        Assert(sent is > 1_000_000 and < size - 1_000_000, "changed in the middle, goes on where it was");
         await ExtensionReloadsAsync();
         Assert(File.Exists(Path.Combine(AppPaths.DataRoot, "extension", "relay.js")), "the extension's new files");
         await FetchedThroughBrowserAsync();
     }
 
-    private static async Task TestAppUpdate(string published)
+    private static async Task TestAppUpdate(string published, Func<Task> startBrowser)
     {
-        if (VersionOf(InstalledExe) != VersionOf(_setupExe)) await SetUpAsync(); // the test before has failed
+        if (VersionOf(InstalledExe) != VersionOf(_setupExe) || AppProcesses().Length == 0) await SetUpAsync(); // the test before has failed
+        await startBrowser();
         using var before = AppProcesses().Single();
         StartApp(); // shows its window
         await PressAsync(MainTitle, "Settings", stays: true);

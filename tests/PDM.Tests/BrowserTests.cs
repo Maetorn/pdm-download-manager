@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using PDM.Core;
 using PDM.Core.Engine;
 using PDM.Core.Ipc;
@@ -104,6 +105,7 @@ internal static partial class Program
         await RunAsync("Real browser: PDM closed → the browser downloads files itself; started again → the extension comes back by itself", Relayed(TestBrowserComesBack));
         await RunAsync("Real browser: speed through the browser", Relayed(TestBrowserSpeed));
         await RunAsync("Real browser: an idle connection stays as long as PDM needs it; afterwards the extension falls asleep", Relayed(TestBrowserIdle));
+        await RunAsync("Real browser: newer files of the extension → it loads them by itself, once; the video button in open pages goes on working", () => TestBrowserNewExtension(exe, profile));
         _pdm.Dispose();
     }
 
@@ -116,6 +118,29 @@ internal static partial class Program
         try { return (await _browser.RunAsync(background, $"chrome.runtime.sendNativeMessage('{AppPaths.NativeHostName}', {{ type: 'ping' }}).then(JSON.stringify, String)")).ToString(); }
         finally { await _browser.DetachAsync(background); }
     }
+
+    /// <summary>
+    /// Waits until a script in the extension's background returns this. The browser gives no answer at all when the extension
+    /// is replaced meanwhile; then it is asked again.
+    /// </summary>
+    private static async Task ExtensionSaysAsync(string expected, string script)
+    {
+        async Task<string> AskAsync()
+        {
+            if (await _browser.BackgroundAsync() is not { } background) return "(does not run)";
+            var answer = await _browser.RunAsync(background, script);
+            await _browser.DetachAsync(background);
+            return answer.ToString();
+        }
+        var said = "";
+        for (var end = DateTime.UtcNow.AddSeconds(30); said != expected && DateTime.UtcNow < end; await Task.Delay(200))
+            try { said = await AskAsync().WaitAsync(TimeSpan.FromSeconds(3)); }
+            catch (Exception ex) { said = ex.Message; }
+        Eq(expected, said, "the extension: " + script);
+    }
+
+    /// <summary>What a click on PDM's icon opens; it asks PDM how things are. Does not wait: it closes when the extension reloads.</summary>
+    private static Task OpenPopupAsync() => _browser.CallAsync("Target.createTarget", new { url = ExtensionInfo.Origin + "popup.html" });
 
     /// <summary>Settings for a new browser, and the folder where it puts what it downloads itself.</summary>
     private static (string Profile, string Kept) NewProfile(string folder)
@@ -412,6 +437,80 @@ internal static partial class Program
         try { await _browser.RunAsync(old, "setTimeout(() => chrome.runtime.reload(), 0)"); } catch (Exception ex) when (ex is not TimeoutException) { }
         Assert(await Until(() => item.Status is DownloadStatus.Completed or DownloadStatus.Error, 40) && item.Status == DownloadStatus.Completed, "completed: " + item.Status + " " + item.Error);
         Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256");
+    }
+
+    /// <summary>PDM was updated: newer files are in the extension's folder, and PDM's answers say so. In a browser of its own.</summary>
+    private static async Task TestBrowserNewExtension(string exe, string usedProfile)
+    {
+        static void Copy(string from, string to)
+        {
+            foreach (var file in Directory.GetFiles(from, "*", SearchOption.AllDirectories))
+            {
+                var target = Path.Combine(to, Path.GetRelativePath(from, file));
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Copy(file, target, overwrite: true);
+            }
+        }
+        var folder = Path.Combine(_work, "browser", "new extension");
+        var extension = Path.Combine(folder, "extension");
+        void PutVersion(string version)
+        {
+            Copy(Path.Combine(RepoRoot()!, "extension", "opera"), extension);
+            var manifest = Path.Combine(extension, "manifest.json");
+            File.WriteAllText(manifest, Regex.Replace(File.ReadAllText(manifest), "(\"version\": *)\"[^\"]*\"", $"$1\"{version}\""));
+        }
+        PutVersion("0.0.1");
+        var (profile, _) = NewProfile(folder);
+        Copy(Path.Combine(usedProfile, "NativeMessagingHosts"), Path.Combine(profile, "NativeMessagingHosts"));
+        var other = _browser;
+        using var browser = _browser = await RealBrowser.StartAsync(exe, profile, extension, _srv.Base);
+        try
+        {
+            var page = await _browser.OpenAsync($"{_srv.BaseLocalhost}/site/index.html");
+            await _browser.RunAsync(page, "document.body.innerHTML = '<video style=\"position:fixed;left:50px;top:100px;width:400px;height:300px\"></video>'");
+            await PressVideoButtonAsync(page, "#before");
+
+            PutVersion("0.0.2");
+            BridgeProtocol.ExtensionVersion = "0.0.2";
+            await OpenPopupAsync();
+            await ExtensionSaysAsync("0.0.2", "chrome.runtime.getManifest().version");
+            await PressVideoButtonAsync(page, "#after");
+            Eq(1, (await _browser.RunAsync(page, "document.querySelectorAll('pdm-video-button').length")).GetInt32(), "buttons in the page");
+
+            // The browser uses another folder than PDM: loading the files again does not help, so it is tried only once.
+            BridgeProtocol.ExtensionVersion = "0.0.3";
+            const string state = "chrome.storage.local.get('reloadTried').then((s) => [chrome.runtime.getManifest().version, s.reloadTried, typeof first].join(' '))";
+            await ExtensionSaysAsync("1", "globalThis.first = 1");
+            await OpenPopupAsync();
+            await ExtensionSaysAsync("0.0.2 0.0.3 undefined", state);
+            await ExtensionSaysAsync("1", "globalThis.first = 1");
+            await OpenPopupAsync();
+            await Task.Delay(4000);
+            await ExtensionSaysAsync("0.0.2 0.0.3 number", state);
+        }
+        finally
+        {
+            BridgeProtocol.ExtensionVersion = null;
+            _browser = other;
+        }
+    }
+
+    /// <summary>Moves the mouse over the page's video and presses the button that PDM's extension shows there.</summary>
+    private static async Task PressVideoButtonAsync(string page, string place)
+    {
+        Task Mouse(string type, int x, int y, string button = "none") => _browser.CallAsync("Input.dispatchMouseEvent", new { type, x, y, button, clickCount = button == "none" ? 0 : 1 }, page);
+        bool Heard() => _pdm.Heard.OfType<VideoMessage>().Any(v => v.PageUrl.EndsWith(place));
+        await _browser.CallAsync("Page.bringToFront", null, page);
+        await _browser.RunAsync(page, $"location.hash = '{place}'");
+        for (var i = 0; i < 50 && !Heard(); i++, await Task.Delay(200))
+        {
+            await Mouse("mouseMoved", 200 + i, 200);
+            await Task.Delay(100);
+            await Mouse("mouseMoved", 390, 90);
+            await Mouse("mousePressed", 390, 90, "left");
+            await Mouse("mouseReleased", 390, 90, "left");
+        }
+        Assert(Heard(), $"PDM hears of the button ({place}); until now: {_pdm.AllHeard}");
     }
 
     private static async Task TestBrowserSpeed()
