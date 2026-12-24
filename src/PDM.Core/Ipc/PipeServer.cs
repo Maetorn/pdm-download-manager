@@ -129,9 +129,10 @@ public sealed class PipeServer : IDisposable
         }
     }
 
+    /// <summary>May be called more than once.</summary>
     public void Dispose()
     {
-        _cts.Cancel();
+        try { _cts.Cancel(); } catch (ObjectDisposedException) { }
         _cts.Dispose();
     }
 }

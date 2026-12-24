@@ -86,11 +86,13 @@ function New-ZipFromFolder([string]$folder, [string]$target) {
 New-ZipFromFolder $extSrc $extZip
 
 # ---- Firefox add-on ----
-# Same files, Firefox's own manifest (event page instead of service worker, add-on ID instead of key).
+# Same files, Firefox's own manifest (event page instead of service worker, add-on ID instead of key). Without relay.js:
+# downloads through the browser need parts of Chromium that Firefox does not have.
 Step 'Packing Firefox add-on -> build\firefox.xpi'
 $ffStage = Join-Path $build 'firefox'
 if (Test-Path $ffStage) { Remove-Item -Recurse -Force $ffStage }
 Copy-Item -Recurse $extStage $ffStage
+Remove-Item -Force (Join-Path $ffStage 'relay.js')
 $ffManifest = [System.IO.File]::ReadAllText((Join-Path $Root 'extension\firefox\manifest.json'))
 $ffManifest = [regex]::new('"version"\s*:\s*"[^"]*"').Replace($ffManifest, '"version": "' + $Version + '"', 1)
 [System.IO.File]::WriteAllText((Join-Path $ffStage 'manifest.json'), $ffManifest, (New-Object System.Text.UTF8Encoding $false))

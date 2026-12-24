@@ -14,7 +14,8 @@ public sealed class RelayRoute(RelayHub hub, string? client, bool always = false
 {
     /// <summary>Connections of one download at the same time. Browsers open six to a server; the user's own pages need some.</summary>
     public const int MaxConnections = 4;
-    /// <summary>How long a job that needs its browser waits for it. An extension that lost PDM tries again once a minute.</summary>
+    /// <summary>How long a job that needs its browser waits for it. An extension that lost PDM asks again after 30 seconds, then
+    /// less and less often; a job that has waited in vain goes on by itself when the browser is back.</summary>
     public static TimeSpan Patience { get; set; } = TimeSpan.FromSeconds(75);
     /// <summary>The same when PDM's own connection has just failed for the first time: right after a hand-over the extension is
     /// about to connect.</summary>

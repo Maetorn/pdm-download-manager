@@ -1,7 +1,10 @@
 using System.Collections.Concurrent;
+using System.IO.Compression;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
 namespace PDM.Tests;
@@ -22,18 +25,21 @@ namespace PDM.Tests;
 ///   cookie    – require Cookie "session=abc" (403 otherwise)
 ///   forbidden – always 403
 ///   hang      – accepts the request and never answers (no headers)
-///   vpn       – 403 unless the request came through the FakeBrowser (a site that does not serve this address)
+///   vpn       – 403 unless the request came through the FakeBrowser or a real one that uses this server as its proxy
+///               (a site that does not serve this address)
 ///   vpnpage   – the same, but a web page with status 200 instead of the 403
 ///   two       – sends to two connections at a time; hangs up on any other without an answer
 ///   twohang   – the same, but the others wait for an answer that never comes
 ///   plain     – all zeros instead of the position pattern (as fast as the connection allows, for speed measurements)
 /// /redirect?to=URL – 302 to URL (sets the cookie "hop=1");   /missing – 404
 /// /echo – the request itself, as text: request line, headers, empty line, body
+/// /gzip – 100,000 letters "a", compressed;   /names – headers with raw UTF-8 and Latin-1 bytes
 /// /auth/{size} – like /file/{size} but needs Basic "user:pass" (401 otherwise)
 /// /stall.html – 200 text/html with a Content-Length, a few bytes of body and then silence (a server that stops mid-body)
 /// /site/*.html – a small web site for the grabber; /files/{name} – small files; /dl.php – a file behind a page-like link
-/// Absolute-form requests ("GET http://host/… HTTP/1.1") are served as a proxy would (counted in ProxyRequests);
-/// with RequireProxyLogin they need Proxy-Authorization "proxy:secret" (407 otherwise).
+/// Absolute-form requests ("GET http://host/… HTTP/1.1") and tunnels (CONNECT; this server then plays the https site) are
+/// served as a proxy would, for every host but "dead.test" (502); counted in ProxyRequests. With RequireProxyLogin they need
+/// Proxy-Authorization "proxy:secret" (407 otherwise).
 /// </summary>
 public sealed class TestServer : IDisposable
 {
@@ -112,28 +118,48 @@ public sealed class TestServer : IDisposable
         }
     }
 
+    private static readonly Lazy<X509Certificate2> Certificate = new(() =>
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var made = new CertificateRequest("CN=PDM test server", key, HashAlgorithmName.SHA256).CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+        return X509CertificateLoader.LoadPkcs12(made.Export(X509ContentType.Pkcs12), null);
+    });
+
     private async Task Serve(TcpClient client)
     {
         using (client)
         {
             client.NoDelay = true;
-            var stream = client.GetStream();
+            Stream stream = client.GetStream();
+            var tunnel = false;
             try
             {
                 while (true)
                 {
                     var head = await ReadHead(stream);
                     if (head == null) return;
+                    if (head.StartsWith("CONNECT ", StringComparison.Ordinal))
+                    {
+                        Interlocked.Increment(ref ProxyRequests);
+                        var dead = head.StartsWith("CONNECT dead.test:", StringComparison.Ordinal);
+                        await Write(stream, dead ? "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n" : "HTTP/1.1 200 Connection established\r\n\r\n");
+                        if (dead) return;
+                        var tls = new SslStream(stream);
+                        await tls.AuthenticateAsServerAsync(Certificate.Value);
+                        (stream, tunnel) = (tls, true);
+                        continue;
+                    }
                     Interlocked.Increment(ref Requests);
-                    var keep = await Handle(stream, head);
+                    var keep = await Handle(stream, head, tunnel);
                     if (!keep) return;
                 }
             }
             catch { }
+            finally { await stream.DisposeAsync(); }
         }
     }
 
-    private static async Task<string?> ReadHead(NetworkStream s)
+    private static async Task<string?> ReadHead(Stream s)
     {
         var sb = new StringBuilder();
         var one = new byte[1];
@@ -147,7 +173,7 @@ public sealed class TestServer : IDisposable
         }
     }
 
-    private async Task<bool> Handle(NetworkStream s, string head)
+    private async Task<bool> Handle(Stream s, string head, bool viaProxy)
     {
         var lines = head.Split("\r\n");
         var parts = lines[0].Split(' ');
@@ -158,13 +184,19 @@ public sealed class TestServer : IDisposable
         if (target.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
         {
             // Absolute form: the client talks to us as its proxy.
+            viaProxy = true;
             Interlocked.Increment(ref ProxyRequests);
             if (RequireProxyLogin && headers.GetValueOrDefault("proxy-authorization", "") != "Basic " + Convert.ToBase64String(Encoding.ASCII.GetBytes("proxy:secret")))
             {
                 await Write(s, "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"p\"\r\nContent-Length: 0\r\n\r\n");
                 return true;
             }
-            target = new Uri(target).PathAndQuery;
+            if (target.StartsWith("http://dead.test", StringComparison.Ordinal))
+            {
+                await Write(s, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+                return true;
+            }
+            target = "/" + target.Split('/', 4)[3]; // as it was written
         }
         var uri = new Uri("http://x" + target);
         var query = System.Web.HttpUtility.ParseQueryString(uri.Query);
@@ -187,6 +219,21 @@ public sealed class TestServer : IDisposable
             if (query["chunked"] != null) await Write(s, answer.Length.ToString("x") + "\r\n");
             await s.WriteAsync(answer);
             if (query["chunked"] != null) await Write(s, "\r\n0\r\n\r\n");
+            return true;
+        }
+        if (uri.AbsolutePath == "/gzip")
+        {
+            var packed = new MemoryStream();
+            using (var gzip = new GZipStream(packed, CompressionLevel.Fastest, leaveOpen: true)) gzip.Write(Enumerable.Repeat((byte)'a', 100_000).ToArray());
+            await Write(s, $"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: {packed.Length}\r\n\r\n");
+            await s.WriteAsync(packed.ToArray());
+            return true;
+        }
+        if (uri.AbsolutePath == "/names")
+        {
+            var utf8 = Encoding.Latin1.GetString(Encoding.UTF8.GetBytes("filename=\"şarkı üß.mp3\""));
+            var city = Encoding.Latin1.GetString(Encoding.UTF8.GetBytes("sehir=Ağrı"));
+            await s.WriteAsync(Encoding.Latin1.GetBytes($"HTTP/1.1 200 OK\r\nContent-Disposition: attachment; {utf8}\r\nX-Latin: caf\u00e9\r\nSet-Cookie: {city}\r\nContent-Length: 0\r\n\r\n"));
             return true;
         }
         if (uri.AbsolutePath.StartsWith("/auth/"))
@@ -232,7 +279,7 @@ public sealed class TestServer : IDisposable
         var seed = modes.Contains("etag2") || modes.Contains("noetag") ? 2 : 0;
         var etag = modes.Contains("etag2") ? "\"v2\"" : "\"v1\"";
 
-        var viaBrowser = headers.ContainsKey("x-via");
+        var viaBrowser = viaProxy || headers.ContainsKey("x-via");
         if (modes.Contains("vpnpage") && !viaBrowser)
         {
             await Write(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 9\r\n\r\n<p>no</p>");
@@ -326,7 +373,7 @@ public sealed class TestServer : IDisposable
         return true;
     }
 
-    private static Task Write(NetworkStream s, string text) => s.WriteAsync(Encoding.ASCII.GetBytes(text)).AsTask();
+    private static Task Write(Stream s, string text) => s.WriteAsync(Encoding.ASCII.GetBytes(text)).AsTask();
 
     public void Dispose()
     {

@@ -114,8 +114,8 @@ public sealed class RelayHandler(RelayRoute route, CookieContainer? cookies) : H
         {
             var url = request.RequestUri!;
             var headers = new List<KeyValuePair<string, string>>();
-            foreach (var (name, values) in request.Headers) headers.Add(new(name, string.Join(name == "User-Agent" ? " " : ", ", values)));
-            if (request.Content != null) foreach (var (name, values) in request.Content.Headers) headers.Add(new(name, string.Join(", ", values)));
+            foreach (var (name, values) in request.Headers.NonValidated) headers.Add(new(name, values.ToString())); // as written, like PDM's own connection
+            if (request.Content != null) foreach (var (name, values) in request.Content.Headers.NonValidated) headers.Add(new(name, values.ToString()));
             if (cookies?.GetCookieHeader(url) is { Length: > 0 } own) headers.Add(new("Cookie", own));
             if (login != null) headers.Add(new("Authorization", login));
 

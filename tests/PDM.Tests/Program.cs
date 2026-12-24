@@ -22,6 +22,7 @@ internal static partial class Program
     {
         if (FakeYtDlp.IsThisProcess) return FakeYtDlp.Run(args);
         if (args.Length == 4 && args[0] == GentleBench.ChildArgument) return await GentleBench.RunChildAsync(args);
+        if (args.Length > 2 && args[0] == BrowserBridge.HelperArgument) return await BrowserBridge.ActAsHelperAsync(args[1], args[2]);
         // The whole suite runs under the app's process protections, so anything they would break shows up here.
         Hardening.Apply();
         _work = Path.Combine(Path.GetTempPath(), "pdm-tests-" + Guid.NewGuid().ToString("N")[..8]);
@@ -40,6 +41,11 @@ internal static partial class Program
         _only = args.FirstOrDefault(a => a.StartsWith("--only=", StringComparison.Ordinal))?["--only=".Length..] ?? ""; // tests with this in their name
 
         var sw = Stopwatch.StartNew();
+        if (args.FirstOrDefault(a => a.StartsWith("--browser=", StringComparison.Ordinal)) is { } browser)
+        {
+            await RunBrowserTestsAsync(browser["--browser=".Length..], hostExe);
+            return Finish(sw);
+        }
         // ---- unit ----
         Run("FileNames: path traversal, reserved names, bidi, length", TestSanitize);
         Run("FileNames: Content-Disposition (filename*, UTF-8, quotes)", TestContentDisposition);
@@ -95,6 +101,7 @@ internal static partial class Program
         await RunAsync("Unknown size (chunked) → OK", TestChunked);
         await RunAsync("Redirect → follows, uses final URL", TestRedirect);
         await RunAsync("Cookies sent only to their own host across redirects", TestCookiesScoped);
+        await RunAsync("Cookies and page addresses with letters like ş or é: sent as browsers do", TestUnusualHeaders);
         await RunAsync("Speed limit 1 MB/s is respected", TestSpeedLimit);
         await RunAsync("Speed limits: a download's own low limit does not use up the shared limit of the others", TestSharedLimitNotWasted);
         await RunAsync("Speed limits: two downloads together stay under the one shared limit", TestSharedLimitTotal);
@@ -142,6 +149,11 @@ internal static partial class Program
             Skip("Native host exe tests", "pass the path to PDM.NativeHost.exe as an argument");
         }
 
+        return Finish(sw);
+    }
+
+    private static int Finish(Stopwatch sw)
+    {
         _srv.Dispose();
         try { Directory.Delete(_work, true); } catch { }
         Console.WriteLine();
@@ -367,7 +379,10 @@ internal static partial class Program
         Assert(!f.GetProperty("background").TryGetProperty("service_worker", out _), "no service worker (Firefox)");
         Assert(!f.TryGetProperty("key", out _), "no Chromium key");
         string Join(JsonElement e, string name) => string.Join(",", e.GetProperty(name).EnumerateArray().Select(x => x.GetString()).Order(StringComparer.Ordinal));
-        Eq(Join(c, "permissions"), Join(f, "permissions"), "same permissions");
+        // Downloads through the browser work in Chromium only (relay.js); Firefox must not ask for more than it needs.
+        string[] chromiumOnly = ["alarms", "declarativeNetRequestWithHostAccess"];
+        Eq(string.Join(",", Join(c, "permissions").Split(',').Except(chromiumOnly)), Join(f, "permissions"), "same permissions, but for those of relay.js");
+        Assert(chromiumOnly.All(p => Join(c, "permissions").Split(',').Contains(p)), "permissions of relay.js");
         Eq(Join(c, "host_permissions"), Join(f, "host_permissions"), "same host permissions");
         Eq(c.GetProperty("content_scripts").GetRawText(), f.GetProperty("content_scripts").GetRawText(), "same content scripts");
         Eq(c.GetProperty("content_security_policy").GetRawText(), f.GetProperty("content_security_policy").GetRawText(), "same CSP");
@@ -1126,6 +1141,28 @@ internal static partial class Program
         Assert(o.Completed, "completed: " + o);
         Assert(job.FinalUrl!.AbsolutePath.StartsWith("/file/"), "final url recorded");
         Eq(TestServer.ExpectedSha(size), Sha(path), "sha256");
+    }
+
+    /// <summary>.NET refuses to send anything but ASCII in headers unless told how; browsers send UTF-8.</summary>
+    private static async Task TestUnusualHeaders()
+    {
+        var job = new DownloadJob
+        {
+            Url = new Uri(_srv.Base + "/file/1000?mode=cookie"),
+            Cookies = Cookies.Build([new CookieData { Name = "sehir", Value = "Ağrı-é", Domain = "127.0.0.1", HostOnly = true }, new CookieData { Name = "session", Value = "abc", Domain = "127.0.0.1", HostOnly = true }]),
+            Referrer = "http://127.0.0.1/sayfa/ığdır?q=é",
+        };
+        var (o, _, _) = await Download("", 1, job);
+        Assert(o.Completed, "completed: " + o);
+        string Sent(string text) => Encoding.Latin1.GetString(Encoding.UTF8.GetBytes(text)); // as the server reads it, byte by byte
+        Assert(_srv.CookieLog.Last().Contains("sehir=" + Sent("Ağrı-é")), "cookie: " + _srv.CookieLog.Last());
+
+        // A cookie the server sets on the way goes back as it came; the name in Content-Disposition is read right.
+        var jar = new System.Net.CookieContainer();
+        var info = await HttpDownloader.ProbeAsync(new DownloadJob { Url = new Uri(_srv.Base + "/names"), Cookies = jar }, default);
+        Eq("şarkı üß.mp3", info.FileName, "name");
+        await HttpDownloader.ProbeAsync(new DownloadJob { Url = new Uri(_srv.Base + "/names"), Cookies = jar }, default);
+        Assert(_srv.CookieLog.Last().EndsWith("|sehir=" + Sent("Ağrı")), "cookie goes back: " + _srv.CookieLog.Last());
     }
 
     private static async Task TestCookiesScoped()

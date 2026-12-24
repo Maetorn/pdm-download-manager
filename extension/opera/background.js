@@ -6,6 +6,7 @@
 const HOST = 'com.pdm.host';
 const IS_FIREFOX = typeof browser !== 'undefined' && !!(browser.runtime && browser.runtime.getBrowserInfo);
 const t = (k, ...a) => chrome.i18n.getMessage(k, a.map(String)) || k;
+if (!IS_FIREFOX) importScripts('relay.js'); // fetches for PDM with this browser's VPN
 
 const DEFAULTS = {
   capture: true,
@@ -39,6 +40,15 @@ function sendNative(msg, timeoutMs = 40000) {
       reject(e);
     }
   });
+}
+
+// For everything PDM may need this browser for later: says which browser asks (relay.js), and looks in the answer whether
+// PDM needs it now. A private window stays out of it.
+async function askPdm(msg, timeoutMs, isPrivate) {
+  const client = IS_FIREFOX || isPrivate ? null : await relay.client().catch(() => null);
+  const resp = await sendNative(client ? { ...msg, client } : msg, timeoutMs);
+  if (client) relay.answered(resp).catch(() => {});
+  return resp;
 }
 
 // ---------------- self-update ----------------
@@ -143,8 +153,8 @@ async function buildItem(url, extra, settings) {
 
 const MAX_SEND = 500; // BridgeProtocol.MaxItems in the app
 
-async function sendDownloads(items, interactive, source) {
-  return sendNative({ type: 'download', items, interactive, source, userAgent: navigator.userAgent });
+async function sendDownloads(items, interactive, source, isPrivate) {
+  return askPdm({ type: 'download', items, interactive, source, userAgent: navigator.userAgent }, undefined, isPrivate);
 }
 
 // ---------------- download capture ----------------
@@ -201,7 +211,7 @@ async function handleDetermining(item, suggest) {
       storeId: item.cookieStoreId, // Firefox: the container the download came from
       incognito: item.incognito,
     }, settings);
-    const resp = await sendDownloads([entry], false, 'capture');
+    const resp = await sendDownloads([entry], false, 'capture', item.incognito);
     if (resp && resp.ok === true) {
       settled = true;
       try { await chrome.downloads.cancel(item.id); } catch { /* finished already */ }
@@ -238,7 +248,7 @@ async function handleCreated(item) {
       storeId: item.cookieStoreId, // Firefox: the container the download came from
       incognito: item.incognito,
     }, settings);
-    const resp = await sendDownloads([entry], false, 'capture');
+    const resp = await sendDownloads([entry], false, 'capture', item.incognito);
     if (resp && resp.ok === true) {
       paused = false;
       try { await chrome.downloads.cancel(item.id); } catch { /* finished already */ }
@@ -409,7 +419,7 @@ async function sendVideo(tab, src, frameUrl, permalink, several) {
     const cookies = await cookiesFor([msg.pageUrl, ...media.map((m) => m.url).slice(0, 5)], settings, tab.cookieStoreId);
     if (cookies) msg.cookies = cookies;
   }
-  return sendNative(msg);
+  return askPdm(msg, undefined, tab.incognito);
 }
 
 // ---------------- context menus ----------------
@@ -424,9 +434,10 @@ function createMenus() {
   });
 }
 
-// On browser start, ask a running PDM once (does not start PDM) so an update is picked up without a download.
-const pingOnce = () => sendNative({ type: 'ping' }, 5000).catch(() => {});
-chrome.runtime.onInstalled.addListener(() => { createMenus(); updateIcon(); });
+// When the browser or this extension starts, ask a running PDM once (does not start PDM): an update is picked up without a
+// download, and downloads that need this browser go on.
+const pingOnce = () => askPdm({ type: 'ping' }, 5000).catch(() => {});
+chrome.runtime.onInstalled.addListener(() => { createMenus(); updateIcon(); pingOnce(); });
 chrome.runtime.onStartup.addListener(() => { createMenus(); updateIcon(); pingOnce(); });
 
 // Asks one frame only (content scripts run in every frame).
@@ -451,14 +462,14 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       const url = info.menuItemId === 'pdm-link' ? info.linkUrl : info.srcUrl;
       if (!isHttp(url)) return;
       const item = await buildItem(url, { referrer: info.pageUrl, pageUrl: info.pageUrl, incognito, storeId: tab.cookieStoreId }, settings);
-      await sendDownloads([item], true, 'menu');
+      await sendDownloads([item], true, 'menu', incognito);
     } else if (info.menuItemId === 'pdm-selection') {
       const links = (await askTab(tab.id, { type: 'selectionLinks' }, info.frameId)) || [];
       const urls = [...new Set(links.map((l) => l.url).filter(isHttp))].slice(0, 500);
       if (!urls.length) return;
       const items = [];
       for (const u of urls) items.push(await buildItem(u, { referrer: info.pageUrl, pageUrl: info.pageUrl, incognito, storeId: tab.cookieStoreId }, settings));
-      await sendDownloads(items, true, 'selection');
+      await sendDownloads(items, true, 'selection', incognito);
     } else if (info.menuItemId === 'pdm-all') {
       const links = (await askTab(tab.id, { type: 'collectLinks' }, info.frameId)) || [];
       // One entry per list page, so two lists opened quickly one after another each keep their own links.
@@ -488,7 +499,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return await sendVideo(sender.tab, msg.src, sender.frameId ? sender.url : null, typeof msg.permalink === 'string' ? msg.permalink : null, msg.several === true);
       }
       case 'ping':
-        return await sendNative({ type: 'ping' }, 5000);
+        return await askPdm({ type: 'ping' }, 5000);
       case 'show':
         return await sendNative({ type: 'show' });
       case 'getMedia':
@@ -497,7 +508,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const settings = await getSettings();
         const tab = await chrome.tabs.get(msg.tabId);
         const item = await buildItem(msg.url, { referrer: tab.url, pageUrl: tab.url, size: msg.size, mime: msg.mime, incognito: tab.incognito, storeId: tab.cookieStoreId }, settings);
-        return await sendDownloads([item], true, 'popup');
+        return await sendDownloads([item], true, 'popup', tab.incognito);
       }
       case 'videoPage': {
         const tab = await chrome.tabs.get(msg.tabId);
@@ -511,7 +522,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!urls.length) return { ok: false };
         const items = [];
         for (const u of urls) items.push(await buildItem(u, { referrer: msg.pageUrl, pageUrl: msg.pageUrl, incognito: !!msg.incognito, storeId: msg.storeId }, settings));
-        const resp = await sendDownloads(items, true, 'grabber');
+        const resp = await sendDownloads(items, true, 'grabber', !!msg.incognito);
         return resp && resp.ok === true ? { ...resp, sent: urls.length } : resp;
       }
       case 'settingsChanged':

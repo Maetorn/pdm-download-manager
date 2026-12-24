@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Text;
 using Microsoft.Win32.SafeHandles;
 using PDM.Core.Models;
 using PDM.Core.Relay;
@@ -263,6 +264,9 @@ public sealed class HttpDownloader
             MaxConnectionsPerServer = 32,
             PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
             ResponseDrainTimeout = TimeSpan.FromSeconds(1),
+            // Like browsers: a site may have put letters like "ş" into its cookies. .NET sends only ASCII unless it is told how.
+            RequestHeaderEncodingSelector = static (_, _) => Encoding.UTF8,
+            ResponseHeaderEncodingSelector = static (name, _) => name.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase) ? Encoding.UTF8 : null,
         };
         NetConfig.Apply(handler);
         return handler;
