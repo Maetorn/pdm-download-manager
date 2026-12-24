@@ -500,13 +500,15 @@ internal static partial class Program
         var manifest = await File.ReadAllTextAsync(ExtensionManifest);
         await File.WriteAllTextAsync(ExtensionManifest, Regex.Replace(manifest, "(\"version\": *)\"[^\"]*\"", "$1\"0.0.1\""));
         await startBrowser();
-        await ExtensionSaysAsync(VersionIn(manifest), "chrome.storage.local.get('reloadTried').then((s) => s.reloadTried)");
-        await Task.Delay(3000);
-        await ExtensionSaysAsync("0.0.1", "chrome.runtime.getManifest().version");
+        await ExtensionSaysAsync("1", "globalThis.first = 1");
+        await _browser.OpenAsync(ExtensionInfo.Origin + "popup.html"); // it asks PDM how things are
+        await ExtensionSaysAsync(VersionIn(manifest) + " undefined 0.0.1", "chrome.storage.local.get('reloadTried').then((s) => [s.reloadTried, typeof first, chrome.runtime.getManifest().version].join(' '))");
         const string path = "/file/6000000/across.zip?mode=cookie,crawl";
-        await ClickAsync(await OpenSiteAsync(), path);
+        var page = await OpenSiteAsync();
+        _srv.ResetCounters();
+        await ClickAsync(page, path);
         await PressAsync(AskWindow, "Download");
-        await Until(() => _srv.BytesServed > 1_000_000, 20);
+        Assert(await Until(() => _srv.BytesServed > 1_000_000, 20), "the download runs");
 
         // What the updater of the release does with the file it has downloaded and checked.
         using var before = AppProcesses().Single();
@@ -519,7 +521,7 @@ internal static partial class Program
 
         var item = await DownloadedAsync(_srv.BaseLocalhost + path);
         Eq(TestServer.ExpectedSha(6_000_000), Sha(item.FullPath), "sha256");
-        await PressAsync(DoneWindow, "Close");
+        Assert(_srv.BytesServed < 6_900_000, $"goes on where it was: {_srv.BytesServed} bytes sent in all");
         await ExtensionReloadsAsync();
         Assert(File.Exists(Path.Combine(AppPaths.DataRoot, "extension", "relay.js")), "the extension's new files");
         await FetchedThroughBrowserAsync();
@@ -527,6 +529,7 @@ internal static partial class Program
 
     private static async Task TestAppUpdate(string published)
     {
+        if (VersionOf(InstalledExe) != VersionOf(_setupExe)) await SetUpAsync(); // the test before has failed
         using var before = AppProcesses().Single();
         StartApp(); // shows its window
         await PressAsync(MainTitle, "Settings", stays: true);

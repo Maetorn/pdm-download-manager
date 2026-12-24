@@ -1819,6 +1819,7 @@ internal static partial class Program
         Note($"normal priority:          {normal}");
         Note($"gentle mode (used):       {gentle}");
         Note($"background mode (1.2.23): {background}");
+        Note($"normal priority again:    {await GentleBench.MeasureAsync("normal", url, dir)}"); // slower than at first: it is the machine
         // The child keeps touching 120 MB; whoever caps the memory cannot keep it in RAM.
         Assert(gentle.WorkingSetMB >= 100, $"memory is not capped: only {gentle.WorkingSetMB} MB of the window stayed in RAM");
         Assert(gentle.PageFaults < 10 * Math.Max(normal.PageFaults, 20_000), $"no constant paging: {gentle.PageFaults} page faults against {normal.PageFaults}");

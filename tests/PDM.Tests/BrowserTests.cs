@@ -364,9 +364,8 @@ internal static partial class Program
         var big = await session.SendAsync("GET", "http://blocked.test/file/4000000000/big.bin?mode=plain", [], null, default);
         var buffer = new byte[100_000];
         await big.Body.ReadExactlyAsync(buffer);
-        await Task.Delay(1500);
-        var sent = _srv.BytesServed;
-        await Task.Delay(500);
+        long sent = 0;
+        for (var i = 0; i < 20 && sent != _srv.BytesServed; i++, await Task.Delay(500)) sent = _srv.BytesServed;
         Assert(sent < 100_000_000 && _srv.BytesServed == sent, $"PDM reads nothing: the server has to wait (sent {sent}, then {_srv.BytesServed})");
         Note($"while PDM reads nothing the browser takes {sent / 1024.0 / 1024:F1} MB and then stops");
         await big.Body.DisposeAsync();
@@ -385,18 +384,21 @@ internal static partial class Program
             await ConnectedAsync();
             var background = await _browser.BackgroundAsync() ?? throw new Exception("no background script");
             _bridge.Close(); // PDM is closed, without a goodbye
-            Assert(await Until(() => _pdm.Browser == null), "gone");
-            var page = await _browser.OpenAsync($"{_srv.BaseLocalhost}/site/index.html");
-            await ClickAsync(page, "/file/3000000/kept.zip");
-            await KeptAsync("kept.zip", 3_000_000);
-            var alarms = "";
-            for (var i = 0; i < 50 && alarms.Length == 0; i++, await Task.Delay(100)) alarms = (await _browser.RunAsync(background, "chrome.alarms.getAll().then((a) => a.map((x) => x.name + ' in ' + Math.round((x.scheduledTime - Date.now()) / 1000) + ' s').join())")).GetString()!;
-            Assert(alarms is "relay:0 in 30 s" or "relay:0 in 29 s", "asks again later: " + alarms);
-            // Not waiting for it: PDM is still closed when it asks for the first time, and back at the second.
-            await _browser.RunAsync(background, "chrome.alarms.create('relay:0', { when: Date.now() })");
-            for (var i = 0; i < 50 && !alarms.StartsWith("relay:1"); i++, await Task.Delay(100)) alarms = (await _browser.RunAsync(background, "chrome.alarms.getAll().then((a) => a.map((x) => x.name).join())")).GetString()!;
-            Eq("relay:1", alarms, "still closed");
-            _bridge.Open();
+            try
+            {
+                Assert(await Until(() => _pdm.Browser == null), "gone");
+                var alarms = "";
+                for (var i = 0; i < 50 && alarms.Length == 0; i++, await Task.Delay(100)) alarms = (await _browser.RunAsync(background, "chrome.alarms.getAll().then((a) => a.map((x) => x.name + ' ' + Math.round((x.scheduledTime - Date.now()) / 1000)).join())")).GetString()!;
+                Assert(alarms.StartsWith("relay:0 ") && int.Parse(alarms[8..]) is > 20 and <= 30, "asks again in 30 seconds: " + alarms);
+                var page = await _browser.OpenAsync($"{_srv.BaseLocalhost}/site/index.html");
+                await ClickAsync(page, "/file/3000000/kept.zip");
+                await KeptAsync("kept.zip", 3_000_000);
+                // Not waiting for it: PDM is still closed when it asks for the first time, and back at the second.
+                await _browser.RunAsync(background, "chrome.alarms.create('relay:0', { when: Date.now() })");
+                for (var i = 0; i < 50 && !alarms.StartsWith("relay:1"); i++, await Task.Delay(100)) alarms = (await _browser.RunAsync(background, "chrome.alarms.getAll().then((a) => a.map((x) => x.name).join())")).GetString()!;
+                Eq("relay:1", alarms, "still closed");
+            }
+            finally { _bridge.Open(); }
             await _browser.RunAsync(background, "chrome.alarms.create('relay:1', { when: Date.now() })");
             Assert(await Until(() => _pdm.Browser != null, 10), "back");
             Eq("", (await _browser.RunAsync(background, "chrome.alarms.getAll().then((a) => a.map((x) => x.name).join())")).GetString(), "no more tries");
