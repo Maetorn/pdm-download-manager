@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
+using PDM.Core;
 using PDM.Core.Engine;
 using PDM.Core.Ipc;
 using PDM.Core.Models;
@@ -90,7 +91,7 @@ internal static partial class Program
         using var bridge = _bridge = new BrowserBridge(profile, hostExe, (r, c, ct) => _pdm.HandleAsync(r, c, ct));
         using var browser = _browser = await RealBrowser.StartAsync(exe, profile, Path.Combine(RepoRoot()!, "extension", "opera"), _srv.Base);
         var hello = await Until(() => _pdm.Client != null, 20);
-        await RunAsync("Real browser: starts with PDM's extension, which says hello and gives its id", async () => Assert(hello, $"PDM heard: {_pdm.AllHeard}; running in the browser: {await _browser.TargetsAsync()}"));
+        await RunAsync("Real browser: starts with PDM's extension, which says hello and gives its id", async () => Assert(hello, $"PDM heard: {_pdm.AllHeard}; helper: {await AskHelperAsync()}; running in the browser: {await _browser.TargetsAsync()}"));
 
         await RunAsync("Real browser: click on a file of a site only the browser reaches → PDM takes it over and downloads it through the browser", Relayed(TestBrowserHandOver));
         await RunAsync("Real browser: a site refuses PDM's address → through the browser; PDM gets it itself → the browser is let go", Relayed(TestBrowserOnlyWhenNeeded));
@@ -104,6 +105,16 @@ internal static partial class Program
         await RunAsync("Real browser: speed through the browser", Relayed(TestBrowserSpeed));
         await RunAsync("Real browser: an idle connection stays as long as PDM needs it; afterwards the extension falls asleep", Relayed(TestBrowserIdle));
         _pdm.Dispose();
+    }
+
+    /// <summary>What comes back when the extension talks to the helper, for a message.</summary>
+    private static async Task<string> AskHelperAsync()
+    {
+        string? background;
+        for (var end = DateTime.UtcNow.AddSeconds(10); (background = await _browser.BackgroundAsync()) == null; await Task.Delay(100))
+            if (DateTime.UtcNow > end) return "(the extension does not run)";
+        try { return (await _browser.RunAsync(background, $"chrome.runtime.sendNativeMessage('{AppPaths.NativeHostName}', {{ type: 'ping' }}).then(JSON.stringify, String)")).ToString(); }
+        finally { await _browser.DetachAsync(background); }
     }
 
     /// <summary>Settings for a new browser, and the folder where it puts what it downloads itself.</summary>

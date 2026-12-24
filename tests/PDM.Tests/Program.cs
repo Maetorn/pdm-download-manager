@@ -31,7 +31,7 @@ internal static partial class Program
         AppPaths.EnsureDirectories();
         Log.Init(AppPaths.LogDir);
         _srv = new TestServer();
-        var hostExe = args.FirstOrDefault(a => a.EndsWith("PDM.NativeHost.exe", StringComparison.OrdinalIgnoreCase));
+        var hostExe = args.FirstOrDefault(a => a.EndsWith("PDM.NativeHost.exe", StringComparison.OrdinalIgnoreCase)) is { } host ? Path.GetFullPath(host) : null;
         // "--part=2/4": every fourth test starting with the second, so the suite can run as four processes at once.
         if (args.FirstOrDefault(a => a.StartsWith("--part=", StringComparison.Ordinal)) is { } part)
         {

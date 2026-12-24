@@ -27,11 +27,13 @@ internal static partial class Program
         if (Directory.Exists(AppPaths.DataRoot)) throw new Exception($"PDM is used on this PC ({AppPaths.DataRoot}); this test is for build servers");
         _appExe = Path.GetFullPath(appExe);
         var folder = Directory.CreateDirectory(Path.Combine(_work, "app")).FullName;
-        Store.SaveSettings(new AppSettings
+        var settings = new AppSettings
         {
-            Version = AppSettings.CurrentVersion, Language = "en", AutoUpdate = false, MinimizeToTray = false, ClipboardMonitor = false,
-            ProxyMode = ProxyMode.None, DownloadFolder = Path.Combine(folder, "saved by PDM"),
-        });
+            Language = "en", AutoUpdate = false, MinimizeToTray = false, ClipboardMonitor = false, ProxyMode = ProxyMode.None,
+            DownloadFolder = Path.Combine(folder, "saved by PDM"),
+        };
+        settings.Normalize();
+        Store.SaveSettings(settings);
         try
         {
             await RunAsync("PDM.exe: starts, puts its extension and helper in place and registers them", TestAppStart);
@@ -84,23 +86,23 @@ internal static partial class Program
             Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
             $element = [Windows.Automation.AutomationElement]
             $type = [Windows.Automation.ControlType]
-            function Where-It($property, $value) { New-Object Windows.Automation.PropertyCondition($property, $value) }
+            function Where-It($property, $value) { [Windows.Automation.PropertyCondition]::new($property, $value) }
             function Find-Window($condition) { $element::RootElement.FindFirst([Windows.Automation.TreeScope]::Children, $condition) }
-            function Find-All($in, $what) { $in.FindAll([Windows.Automation.TreeScope]::Descendants, (Where-It $element::ControlTypeProperty $what)) }
+            function Find-All($in, $what) { $in.FindAll([Windows.Automation.TreeScope]::Descendants, (Where-It ($element::ControlTypeProperty) $what)) }
             $seen = '(window did not appear)'
             $end = (Get-Date).AddSeconds(40)
             while ((Get-Date) -lt $end) {
               Start-Sleep -Milliseconds 100
               try {
-                $w = Find-Window (Where-It $element::NameProperty $env:PDM_WINDOW)
+                $w = Find-Window (Where-It ($element::NameProperty) $env:PDM_WINDOW)
                 if (-not $w) { continue }
-                $seen = @(Find-All $w $type::Text | ForEach-Object { $_.Current.Name }) -join ' | '
+                $seen = @(Find-All $w ($type::Text) | ForEach-Object { $_.Current.Name }) -join ' | '
                 if (-not $seen.Contains([string]$env:PDM_TEXT)) { continue }
-                $b = Find-All $w $type::Button | Where-Object { $_.Current.Name -eq $env:PDM_BUTTON -and $_.Current.IsEnabled } | Select-Object -First 1
+                $b = Find-All $w ($type::Button) | Where-Object { $_.Current.Name -eq $env:PDM_BUTTON -and $_.Current.IsEnabled } | Select-Object -First 1
                 if (-not $b) { continue }
                 $handle = $w.Current.NativeWindowHandle
                 $b.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-                while (Find-Window (Where-It $element::NativeWindowHandleProperty $handle)) { Start-Sleep -Milliseconds 100 }
+                while (Find-Window (Where-It ($element::NativeWindowHandleProperty) $handle)) { Start-Sleep -Milliseconds 100 }
                 [Console]::Out.Write($seen)
                 exit 0
               } catch { $problem = $_ }
@@ -153,6 +155,8 @@ internal static partial class Program
     {
         const int size = 20_000_000;
         const string site = "http://blocked.test";
+        var answer = await AskHelperAsync();
+        Assert(answer.Contains("\"ok\":true"), "the extension asks PDM: " + answer);
         var path = $"/file/{size}/by%20click.zip?mode=cookie";
         var page = await _browser.OpenAsync(site + "/site/index.html");
         await _browser.RunAsync(page, "document.cookie = 'session=abc; path=/'");
