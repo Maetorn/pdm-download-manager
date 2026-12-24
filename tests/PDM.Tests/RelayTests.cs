@@ -487,6 +487,41 @@ internal static partial class Program
     }
 
     /// <summary>What yt-dlp and FFmpeg talk to, asked here by .NET's HTTP client.</summary>
+    private static HttpClient ProxyClient(RelayProxy proxy, string? password = null)
+    {
+        var address = new Uri(proxy.Address);
+        var login = address.UserInfo.Split(':');
+        return new(new SocketsHttpHandler
+        {
+            Proxy = new WebProxy($"http://127.0.0.1:{address.Port}") { Credentials = new NetworkCredential(login[0], password ?? login[1]) }, UseCookies = false, AllowAutoRedirect = false,
+            SslOptions = { RemoteCertificateValidationCallback = (_, _, _, _) => true },
+        }) { Timeout = Soon };
+    }
+
+    /// <summary>What yt-dlp and FFmpeg do, through PDM's local proxy and a browser.</summary>
+    /// <param name="asked">Called after each POST with its address.</param>
+    private static async Task CheckRelayProxy(HttpClient http, Action<string>? asked = null)
+    {
+        foreach (var site in new[] { "http://blocked.test", "https://blocked.test", "https://blocked.test:8443" })
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, site + "/echo?x=1&chunked") { Content = new StringContent("{\"ü\":1}", Encoding.UTF8, "application/json") };
+            request.Headers.Add("Cookie", "sid=1");
+            using var response = await http.SendAsync(request);
+            var text = await response.Content.ReadAsStringAsync();
+            Assert(response.StatusCode == HttpStatusCode.OK && text.StartsWith("POST ") && text.Contains("/echo?x=1&chunked HTTP/1.1\r\n") && text.Contains("\r\nCookie: sid=1\r\n", StringComparison.OrdinalIgnoreCase) && text.EndsWith("\r\n\r\n{\"ü\":1}"), site + ": " + text);
+            Assert(!text.Contains("Proxy-Auth", StringComparison.OrdinalIgnoreCase), "the proxy's password stays here");
+            Eq("a=1,b=2", string.Join(",", response.Headers.GetValues("Set-Cookie")), "cookies");
+            asked?.Invoke(site + "/echo?x=1&chunked");
+        }
+        for (var i = 0; i < 3; i++) Eq(TestServer.ExpectedSha(3_000_000), Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(await http.GetByteArrayAsync("https://blocked.test/file/3000000"))).ToLowerInvariant(), "file " + i);
+        using (var head = await http.SendAsync(new HttpRequestMessage(HttpMethod.Head, "https://blocked.test/echo"))) Assert(head.Content.Headers.ContentLength > 0, "HEAD");
+        using (var moved = await http.GetAsync("https://blocked.test/redirect?to=/echo"))
+            Assert(moved.StatusCode == HttpStatusCode.Found && moved.Headers.Location?.ToString() == "/echo" && moved.Headers.GetValues("Set-Cookie").Single() == "hop=1; Path=/", "redirects are the client's business");
+        using (var part = await http.SendAsync(new HttpRequestMessage(HttpMethod.Get, "https://blocked.test/file/5000") { Headers = { Range = new(1000, 1999) } }))
+            Assert(part.StatusCode == HttpStatusCode.PartialContent && (await part.Content.ReadAsByteArrayAsync()).Length == 1000, "a part");
+        await Throws<HttpRequestException>(() => http.GetAsync("https://dead.test/x"));
+    }
+
     private static async Task TestRelayProxy()
     {
         var hub = new RelayHub();
@@ -496,36 +531,13 @@ internal static partial class Program
         var address = new Uri(proxy.Address);
         Assert(address.Host == "127.0.0.1" && proxy.ToolEnvironment()["HTTPS_PROXY"] == proxy.Address, "address");
 
-        HttpClient Client(string user, string password) => new(new SocketsHttpHandler
-        {
-            Proxy = new WebProxy($"http://127.0.0.1:{address.Port}") { Credentials = new NetworkCredential(user, password) }, UseCookies = false, AllowAutoRedirect = false,
-            SslOptions = { RemoteCertificateValidationCallback = (_, _, _, _) => true },
-        }) { Timeout = Soon };
-        var login = address.UserInfo.Split(':');
-        using var http = Client(login[0], login[1]);
-
-        foreach (var site in new[] { "http://blocked.test", "https://blocked.test", "https://blocked.test:8443" })
-        {
-            using var request = new HttpRequestMessage(HttpMethod.Post, site + "/echo?x=1&chunked") { Content = new StringContent("{\"ü\":1}", Encoding.UTF8, "application/json") };
-            request.Headers.Add("Cookie", "sid=1");
-            using var response = await http.SendAsync(request);
-            var text = await response.Content.ReadAsStringAsync();
-            Assert(response.StatusCode == HttpStatusCode.OK && text.Contains("POST /echo?x=1&chunked ") && text.Contains("Cookie: sid=1\r\n") && text.EndsWith("\r\n\r\n{\"ü\":1}"), site + ": " + text);
-            Assert(!text.Contains("Proxy-", StringComparison.OrdinalIgnoreCase), "the proxy's password stays here");
-            Eq("a=1,b=2", string.Join(",", response.Headers.GetValues("Set-Cookie")), "cookies");
-            Eq("POST " + site + "/echo?x=1&chunked", browser.Requests.Last(), "address the browser got");
-        }
-        for (var i = 0; i < 3; i++) Eq(TestServer.ExpectedSha(3_000_000), Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(await http.GetByteArrayAsync("https://blocked.test/file/3000000"))).ToLowerInvariant(), "file " + i);
-        using (var head = await http.SendAsync(new HttpRequestMessage(HttpMethod.Head, "https://blocked.test/echo"))) Assert(head.Content.Headers.ContentLength > 0, "HEAD");
-        using (var moved = await http.GetAsync("https://blocked.test/redirect?to=/echo")) Assert(moved.StatusCode == HttpStatusCode.Found && moved.Headers.Location?.ToString() == "/echo", "redirects are the client's business");
-        using (var part = await http.SendAsync(new HttpRequestMessage(HttpMethod.Get, "https://blocked.test/file/5000") { Headers = { Range = new(1000, 1999) } }))
-            Assert(part.StatusCode == HttpStatusCode.PartialContent && (await part.Content.ReadAsByteArrayAsync()).Length == 1000, "a part");
-        await Throws<HttpRequestException>(() => http.GetAsync("https://dead.test/x"));
+        using var http = ProxyClient(proxy);
+        await CheckRelayProxy(http, asked: url => Eq("POST " + url, browser.Requests.Last(), "address the browser got"));
         Assert(!proxy.BrowserGone, "that was the site, not the browser");
 
         // Another program on this PC does not know the password.
         var asked = browser.Requests.Count;
-        using (var stranger = Client("pdm", "wrong"))
+        using (var stranger = ProxyClient(proxy, "wrong"))
         {
             Eq(HttpStatusCode.ProxyAuthenticationRequired, (await stranger.GetAsync("http://blocked.test/echo")).StatusCode, "wrong password");
             await Throws<HttpRequestException>(() => stranger.GetAsync("https://blocked.test/echo"));

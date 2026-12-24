@@ -29,6 +29,8 @@ internal static partial class Program
         }
 
         public DownloadManager Manager { get; }
+        /// <summary>The user has just switched the way through the browser off.</summary>
+        public volatile bool Refuses;
         /// <summary>Everything the extension said, in order.</summary>
         public ConcurrentQueue<BridgeMessage> Heard { get; } = new();
         public string AllHeard => string.Join(", ", Heard.Select(m => m is DownloadMessage d ? "download " + string.Join(" ", d.Items.Select(i => i.Url)) : m.ToString()));
@@ -52,7 +54,7 @@ internal static partial class Program
             {
                 case PingMessage p:
                     return BridgeProtocol.Ok(0, Ui(() => Manager.WantsBrowser(p.Client)));
-                case RelayMessage when Manager.Settings.BrowserRoute == BrowserRoute.Never:
+                case RelayMessage when Refuses:
                     return BridgeProtocol.Error("relay");
                 case RelayMessage r:
                     await Manager.Browsers.ServeAsync(connection, r.Client, ct);
@@ -100,9 +102,13 @@ internal static partial class Program
         await RunAsync("Real browser: a site refuses PDM's address → through the browser; PDM gets it itself → the browser is let go", Relayed(TestBrowserOnlyWhenNeeded));
         await RunAsync("Real browser: sends exactly what PDM gives it and returns the answer unchanged (http)", Relayed(() => TestBrowserFetch("http://blocked.test")));
         await RunAsync("Real browser: the same with https", Relayed(() => TestBrowserFetch("https://blocked.test")));
+        await RunAsync("Real browser: switches to https by itself where a site demands it → PDM follows", Relayed(TestBrowserUpgrade));
+        await RunAsync("Real browser: yt-dlp's way: PDM's local proxy, then the browser", Relayed(TestBrowserProxy));
+        await RunAsync("Real browser: PDM does not want the connection → the extension does not try again", Relayed(TestBrowserRefused));
         await RunAsync("Real browser: stops with PDM: cancelled requests, a reader that does not read", Relayed(TestBrowserFlow));
         await RunAsync("Real browser: PDM closed and started again → the extension comes back by itself", Relayed(TestBrowserComesBack));
         await RunAsync("Real browser: speed through the browser", Relayed(TestBrowserSpeed));
+        await RunAsync("Real browser: an idle connection stays as long as PDM needs it; afterwards the extension falls asleep", Relayed(TestBrowserIdle));
         _pdm.Dispose();
     }
 
@@ -253,6 +259,72 @@ internal static partial class Program
         Assert(answers.All(a => a), "each with its own headers");
         var cookies = (await _browser.RunAsync(page, "document.cookie")).GetString();
         Eq("browser=secret", string.Join("; ", cookies!.Split("; ").Where(c => !c.StartsWith("session="))), "the browser did not keep cookies of PDM's requests");
+    }
+
+    private static async Task TestBrowserUpgrade()
+    {
+        using var hold = _pdm.Ui(() => _pdm.Manager.HoldBrowser(_pdm.Client));
+        var session = await ConnectedAsync();
+        // Browsers know that all names ending in ".dev" want https.
+        var first = await session.SendAsync("GET", "http://pdm-test.dev/echo?q=1", [], null, default);
+        await first.Body.DisposeAsync();
+        Eq("307 https://pdm-test.dev/echo?q=1", first.Status + " " + first.Headers.FirstOrDefault(h => h.Key.Equals("Location", StringComparison.OrdinalIgnoreCase)).Value, "what PDM hears of it");
+        using var http = new HttpClient(new RelayHandler(new RelayRoute(_pdm.Manager.Browsers, session.Client, always: true), null)) { Timeout = Soon };
+        using var request = new HttpRequestMessage(HttpMethod.Get, "http://pdm-test.dev/echo?q=2") { Headers = { { "X-Own", "1" } } };
+        using var response = await http.SendAsync(request);
+        var text = await response.Content.ReadAsStringAsync();
+        Assert(text.StartsWith("GET /echo?q=2 ") && text.Contains("X-Own: 1\r\n", StringComparison.OrdinalIgnoreCase), "answer: " + text);
+        Eq("https://pdm-test.dev/echo?q=2", request.RequestUri!.AbsoluteUri, "where it came from");
+    }
+
+    private static async Task TestBrowserProxy()
+    {
+        using var hold = _pdm.Ui(() => _pdm.Manager.HoldBrowser(_pdm.Client));
+        var session = await ConnectedAsync();
+        using var proxy = new RelayProxy(new RelayRoute(_pdm.Manager.Browsers, session.Client, always: true));
+        using var http = ProxyClient(proxy);
+        await CheckRelayProxy(http);
+        Assert(!proxy.BrowserGone && session.IsOpen, "still connected");
+    }
+
+    private static async Task TestBrowserRefused()
+    {
+        await _pdm.Ui(() => { _pdm.Manager.LetBrowsersGo(TimeSpan.Zero); return Task.CompletedTask; });
+        Assert(await Until(() => _pdm.Manager.Browsers.IsEmpty), "nobody connected");
+        using var hold = _pdm.Ui(() => _pdm.Manager.HoldBrowser(_pdm.Client));
+        _pdm.Refuses = true;
+        try
+        {
+            int Asked() => _pdm.Heard.Count(m => m is RelayMessage);
+            var before = Asked();
+            await _browser.OpenAsync(ExtensionInfo.Origin + "popup.html");
+            Assert(await Until(() => Asked() == before + 1, 10), "asked: " + _pdm.AllHeard);
+            var background = await _browser.BackgroundAsync() ?? throw new Exception("no background script");
+            for (var i = 0; i < 10; i++, await Task.Delay(50)) Eq(0, (await _browser.RunAsync(background, "chrome.alarms.getAll().then((a) => a.length)")).GetInt32(), "does not try again");
+            await _browser.DetachAsync(background);
+            Eq(before + 1, Asked(), "asked once");
+        }
+        finally { _pdm.Refuses = false; }
+        await ConnectedAsync(); // and when PDM wants it again, it comes
+    }
+
+    private static async Task TestBrowserIdle()
+    {
+        // Browsers put a script without anything to do to sleep after 30 seconds; here nobody may be attached to it as a debugger.
+        using (_pdm.Ui(() => _pdm.Manager.HoldBrowser(_pdm.Client)))
+        {
+            var session = await ConnectedAsync();
+            await Task.Delay(TimeSpan.FromSeconds(40));
+            Assert(session.IsOpen && _pdm.Browser == session, "still connected after 40 seconds");
+            var answer = await session.SendAsync("GET", "http://blocked.test/echo?idle", [], null, default);
+            Assert((await TextOf(answer.Body)).Contains("/echo?idle "), "and works");
+        }
+        await _pdm.Ui(() => { _pdm.Manager.LetBrowsersGo(TimeSpan.Zero); return Task.CompletedTask; });
+        Assert(await Until(() => _pdm.Manager.Browsers.IsEmpty), "let go");
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (!await _browser.IsAsleepAsync() && sw.Elapsed < TimeSpan.FromSeconds(60)) await Task.Delay(500);
+        Assert(await _browser.IsAsleepAsync(), "asleep");
+        Note($"asleep {sw.Elapsed.TotalSeconds:F0} s after PDM's goodbye");
     }
 
     private static async Task TestBrowserFlow()

@@ -127,14 +127,16 @@ internal sealed class RealBrowser : IDisposable
         throw new TimeoutException("page did not load: " + url);
     }
 
-    /// <summary>The extension's background script; null while the browser has put it to sleep.</summary>
-    public async Task<string?> BackgroundAsync()
-    {
-        foreach (var target in (await CallAsync("Target.getTargets")).GetProperty("targetInfos").EnumerateArray())
-            if (target.GetProperty("type").GetString() == "service_worker" && target.GetProperty("url").GetString()!.StartsWith(ExtensionInfo.Origin, StringComparison.Ordinal))
-                return await AttachAsync(target.GetProperty("targetId").GetString()!);
-        return null;
-    }
+    private async Task<string?> FindBackgroundAsync() =>
+        (await CallAsync("Target.getTargets")).GetProperty("targetInfos").EnumerateArray()
+            .Where(t => t.GetProperty("type").GetString() == "service_worker" && t.GetProperty("url").GetString()!.StartsWith(ExtensionInfo.Origin, StringComparison.Ordinal))
+            .Select(t => t.GetProperty("targetId").GetString()).FirstOrDefault();
+
+    /// <summary>The browser has put the extension's background script to sleep.</summary>
+    public async Task<bool> IsAsleepAsync() => await FindBackgroundAsync() == null;
+
+    /// <summary>The extension's background script; null while it sleeps. It cannot fall asleep until <see cref="DetachAsync"/>.</summary>
+    public async Task<string?> BackgroundAsync() => await FindBackgroundAsync() is { } target ? await AttachAsync(target) : null;
 
     /// <summary>CPU time of all the browser's processes so far, in seconds.</summary>
     public async Task<double> CpuSecondsAsync() =>

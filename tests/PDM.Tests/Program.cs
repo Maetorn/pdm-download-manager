@@ -38,7 +38,7 @@ internal static partial class Program
             var numbers = part["--part=".Length..].Split('/').Select(int.Parse).ToArray();
             (_part, _parts) = (numbers[0] - 1, numbers[1]);
         }
-        _only = args.FirstOrDefault(a => a.StartsWith("--only=", StringComparison.Ordinal))?["--only=".Length..] ?? ""; // tests with this in their name
+        _only = args.FirstOrDefault(a => a.StartsWith("--only=", StringComparison.Ordinal))?["--only=".Length..] ?? ""; // tests with this in their name; "--only=!text": all others
 
         var sw = Stopwatch.StartNew();
         if (args.FirstOrDefault(a => a.StartsWith("--browser=", StringComparison.Ordinal)) is { } browser)
@@ -168,7 +168,8 @@ internal static partial class Program
 
     private static string _only = "";
 
-    private static bool IsOurs(string name) => _number++ % _parts == _part && name.Contains(_only, StringComparison.OrdinalIgnoreCase);
+    private static bool IsOurs(string name) => _number++ % _parts == _part
+        && (_only.StartsWith('!') ? !name.Contains(_only[1..], StringComparison.OrdinalIgnoreCase) : name.Contains(_only, StringComparison.OrdinalIgnoreCase));
 
     private static void Run(string name, Action test)
     {
