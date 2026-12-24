@@ -65,7 +65,7 @@ src/PDM.Core/                   Engine and everything without UI (also used by t
   Archives.cs                   Zip extraction (.NET) and 7z/rar/tar (Windows tar.exe), MOTW propagation
   BatchPattern.cs               "file[001-120].jpg" / "[a-z]" expansion
   DiskSpace.cs                  Free-space checks, disk-full error code
-  GentleMode.cs                 Low CPU, memory and disk priority while downloads run (without Windows' memory cap)
+  GentleMode.cs                 Low CPU, memory and disk priority while PDM works (without Windows' memory cap)
   History.cs                    Finished downloads + per-day totals (history.json), debounced saves
   ListTransfer.cs               Export/import of the list (.txt links / .json)
   Log.cs                        File logger with secret scrubbing, 7-day retention
@@ -227,7 +227,8 @@ Saves are atomic (temp file → `File.Replace` with `.bak`).
    **A web page in place of the file** (an expired link, a login page, a country block) is an error of its own: the page is
    not saved as the file, and what is already downloaded is kept for a refreshed address.
 8. **Finish:** rename to the final name (auto-rename on conflict), Attachment Services (Mark-of-the-Web + AV
-   scan), optional SHA-256 verification, history record, optional auto-extract.
+   scan), optional SHA-256 verification, history record, optional auto-extract. An after-queue action (exit, sleep, shut
+   down) waits until the last archive is unpacked.
 
 ### 4.4 Video
 
@@ -257,19 +258,24 @@ Saves are atomic (temp file → `File.Replace` with `.bak`).
   - yt-dlp and Deno come from their own projects' GitHub releases; the Windows FFmpeg build comes from
     `yt-dlp/FFmpeg-Builds` (not from the FFmpeg project). Each file is verified against the SHA-256 list in the same
     release, which proves it is that release's file, not who built it.
-  - yt-dlp and Deno are kept up to date in the background (every 12 h, skipped while a video job runs).
+  - yt-dlp and Deno are kept up to date in the background (every 12 h; while a video downloads or a file is converted it
+    looks again after 10 minutes).
 
 ### 4.5 Self-update (`UpdateService`, `UpdateClient`)
 
-- **When:** 3 minutes after start, then every 6 hours, or on demand (Settings → Updates → Check now).
+- **When:** 3 minutes after start, then every 6 hours, or on demand (Settings → Updates → Check now). While something
+  downloads, is unpacked or converted the automatic check waits, 10 minutes at a time and at most 6 hours: the update is
+  itself a large download.
 - **Check:** `GET https://api.github.com/repos/Maetorn/pdm-download-manager/releases/latest` with no token (the
   repository is public).
 - **Accepted:** only a newer version, only assets whose API URL belongs to this repository, a size cap of 400 MB,
   and `PDM.exe.sha256` must match the downloaded bytes.
 - **Install:**
-  - Only when no download is running: rename `PDM.exe` → `PDM.exe.old`, new file → `PDM.exe`, start it with
-    `--wait-pid <old pid> --updated`, exit.
-  - The new instance deletes `.old`.
+  - Only when that cuts nothing off (`PdmApp.MayRestart`): nothing downloads, is unpacked or converted, no window of PDM is
+    open except the main window in the background, and no countdown to sleep or shutdown runs. Until then the verified file
+    waits; it is not downloaded again.
+  - Rename `PDM.exe` → `PDM.exe.old`, new file → `PDM.exe`, start it with `--wait-pid <old pid> --updated`, exit.
+  - The new instance deletes `.old`. It comes back as it was (tray, minimized or open) and not in front of other windows.
 - **Migration:** an old saved GitHub token (from when the repository was private) is dropped by
   `AppSettings.Normalize()`.
 
@@ -291,6 +297,8 @@ Saves are atomic (temp file → `File.Replace` with `.bak`).
   - HKCU only: Chrome/Chromium keys (Opera reads these), the Edge key and the Mozilla key.
   - Each manifest allows only PDM's fixed extension ID (`dloanbeiidcfnnmdmgpcdhbkenjjangb`) or the Firefox
     add-on ID (`pdm-download-manager@maetorn`).
+  - A new version of the host replaces the old one even while a browser is running it: the old file is renamed and deleted
+    at a later start.
 
 ### 4.7 Downloads through the browser
 
@@ -323,7 +331,16 @@ the browser that has it open often can. PDM has no VPN of its own; it lets the b
   another connected browser window may fetch them, without its cookies and without leaving anything in its history or cache.
 - **Not covered:** Firefox. Its add-on does not contain `relay.js`; it would need a version of its own.
 
-### 4.8 Localization
+### 4.8 Setup and uninstall (`Installer`, `SetupWindow`)
+
+- **Setup** is `PDM.exe` under the name `PDM-Setup.exe`. It asks a running PDM to exit, copies itself to
+  `%LOCALAPPDATA%\Programs\PDM` and writes the shortcuts, the entry in "Installed apps", the start with Windows (if chosen),
+  the native host and the extension folders. On an existing installation its boxes start with what is set now.
+- **Uninstall** (`PDM.exe --uninstall`) asks first, then whether settings, list and video tools go, too. It removes the
+  registry entries, shortcuts, native host and extension folders at once; what is in use, usually `PDM.exe` itself, is
+  deleted a few seconds after the last message is closed. Downloaded files stay.
+
+### 4.9 Localization
 
 - **App:**
   - `Loc.T(key)` covers 402 keys.
@@ -446,7 +463,7 @@ PDM can only ask over a connection the extension opened itself, to the host it i
 
 - **Local build:** `powershell -ExecutionPolicy Bypass -File build.ps1`. The output goes to `dist\` (see
   BUILD.md).
-- **Tests:** `tests/PDM.Tests`, a console runner, 95 tests (`--part=1/4` runs every fourth one, `--only=text`
+- **Tests:** `tests/PDM.Tests`, a console runner, 97 tests (`--part=1/4` runs every fourth one, `--only=text`
   those with the text in their name). They cover:
   - file names, bridge validation, Firefox manifests, languages;
   - yt-dlp arguments and format choice, cookies, updater parsing;
@@ -459,9 +476,11 @@ PDM can only ask over a connection the extension opened itself, to the host it i
     cookies and redirects, yt-dlp's proxy.
   - On Linux 3 Windows-only tests fail and 9 are skipped; everything else runs.
 - **Tests with a real browser** (`--browser=<path of the browser>`): 12 tests of the extension in it, with PDM's engine at the
-  other end. They run with Edge on every change (`browser.yml`) and on Linux with any Chromium. With `--app=<PDM.exe>` 7 more
-  operate the finished program from outside, through Windows' interface for screen readers: hand-over, window, download
-  through the browser, cancelling twice, starting and closing PDM. These only start where PDM has never been used.
+  other end. They run with Edge on every change (`browser.yml`) and on Linux with any Chromium. With `--app=<PDM-Setup.exe>`
+  13 more operate the finished program from outside, through Windows' interface for screen readers: setup, hand-over, window,
+  download through the browser, cancelling twice, starting and closing PDM, setup again, uninstall with and without the
+  settings. With `--published=<PDM-Setup.exe>` 2 more take the newest release to this version, during a download, and this
+  version to that release. These only start where PDM has never been used.
 - **UI tour:** `ui-tour.yml` builds with `-p:UiTour=true` and runs `PDM.exe --ui-tour <dir> <lang> <theme>` for
   5 languages × light/dark. It produces 330 screenshots and a report of text that is cut, clipped by a parent or
   below 3:1 contrast. The last run reported none.
@@ -476,7 +495,7 @@ PDM can only ask over a connection the extension opened itself, to the host it i
   minimized, and the browser-bridge status is cached.
 - When idle in the tray the app runs a GC and trims its working set. GC is non-concurrent and workstation.
 - Disk writes are batched (≤1 MB / 250 ms). Buffers come from `ArrayPool`.
-- While downloads run PDM lowers its CPU, memory and disk priority (`GentleMode`). Windows' own background mode is not
+- While it downloads, unpacks or converts, PDM lowers its CPU, memory and disk priority (`GentleMode`). Windows' own background mode is not
   used: it caps the process at about 31 MB of RAM and makes it page all the time (measured, see TEST_RESULTS.md).
 - Segment bars redraw only when something visible changed; minimized progress windows only update their title.
 - `PDM.exe` is uncompressed single-file with ReadyToRun, so it maps straight from disk and starts faster.
@@ -509,8 +528,9 @@ PDM can only ask over a connection the extension opened itself, to the host it i
     storage are not collected.
   - At most 500 links go in one send from the link list; the page shows how many were handed over and keeps the rest
     ticked.
-- **MANUAL items** in TEST_RESULTS.md: real-browser flows, sleep/shutdown actions, high-DPI, language switching
-  through Settings, uninstall message boxes, the extension in German/French/Italian browsers.
+- **MANUAL items** in TEST_RESULTS.md: Opera and Firefox themselves (automatic tests use Edge and Chromium), real video
+  sites, sleep/shutdown actions, high-DPI, language switching through Settings, the extension in German/French/Italian
+  browsers.
 
 ---
 

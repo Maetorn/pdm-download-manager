@@ -59,7 +59,9 @@ To uninstall: Settings → About → "Uninstall PDM…", or Windows "Apps & feat
 
 Every change merged into `main` is built and tested on Windows by GitHub Actions and published under **Releases**
 (the last 5 are kept). PDM checks a few minutes after it starts and every 6 hours; it downloads a newer version,
-verifies its SHA-256 and swaps itself in **only while nothing is downloading**. No account or token is needed.
+verifies its SHA-256 and swaps itself in **only when that disturbs nothing**: no download, extraction or conversion is
+running and you are not working in one of its windows. While something downloads the check itself waits, too, because the
+update is a large file. No account or token is needed.
 Check by hand: Settings → Updates → **Check now**.
 
 When PDM updates, it also updates the extension folder; the extension notices and reloads itself.

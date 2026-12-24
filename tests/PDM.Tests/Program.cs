@@ -45,7 +45,8 @@ internal static partial class Program
         if (args.FirstOrDefault(a => a.StartsWith("--browser=", StringComparison.Ordinal)) is { } browser)
         {
             var app = args.FirstOrDefault(a => a.StartsWith("--app=", StringComparison.Ordinal))?["--app=".Length..];
-            await (app != null ? RunAppTestsAsync(browser["--browser=".Length..], app) : RunBrowserTestsAsync(browser["--browser=".Length..], hostExe));
+            var published = args.FirstOrDefault(a => a.StartsWith("--published=", StringComparison.Ordinal))?["--published=".Length..];
+            await (app != null ? RunAppTestsAsync(browser["--browser=".Length..], app, published) : RunBrowserTestsAsync(browser["--browser=".Length..], hostExe));
             return Finish(sw);
         }
         // ---- unit ----

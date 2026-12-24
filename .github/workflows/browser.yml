@@ -1,6 +1,6 @@
 # PDM with a real browser: Edge, which is part of the Windows runner, with PDM's extension in it and a local server that
 # plays the internet. First the extension with PDM's helper program, pipe and engine; then the finished program from setup
-# to uninstall, its windows operated from outside like a user does.
+# to uninstall, its windows operated from outside like a user does, and the updates from the newest release and to it.
 name: browser
 
 on:
@@ -40,10 +40,18 @@ jobs:
           dotnet run --no-build --project tests\PDM.Tests\PDM.Tests.csproj -c Release -- "--browser=$edge" build\host\PDM.NativeHost.exe
           exit $LASTEXITCODE
 
-      - name: The finished PDM with Edge, from setup to uninstall
+      - name: Get the newest release
+        if: success() || failure()
+        continue-on-error: true # without one the updates are not tested
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download --repo $env:GITHUB_REPOSITORY --pattern PDM-Setup.exe --dir published
+
+      - name: The finished PDM with Edge, from setup to uninstall, and its updates
         if: success() || failure()
         shell: powershell
         run: |
           $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
-          dotnet run --no-build --project tests\PDM.Tests\PDM.Tests.csproj -c Release -- "--browser=$edge" --app=dist\PDM-Setup.exe
+          dotnet run --no-build --project tests\PDM.Tests\PDM.Tests.csproj -c Release -- "--browser=$edge" --app=dist\PDM-Setup.exe --published=published\PDM-Setup.exe
           exit $LASTEXITCODE

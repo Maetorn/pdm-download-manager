@@ -45,6 +45,7 @@ What it does:
 | *(exe name contains "Setup")* or `--install` | Setup window |
 | `--uninstall` | Uninstall (asks first) |
 | `--tray` | Start hidden in the tray |
+| `--minimized`, `--background` | Start minimized; start without coming to the front (after an automatic update) |
 | `--exit` | Ask the running instance to exit |
 | `<http(s) URL> …` | Add download(s); forwarded to the running instance if there is one |
 
@@ -74,9 +75,11 @@ dotnet run --project tests/PDM.Tests -- --browser=/usr/bin/chromium             
 dotnet run --project tests\PDM.Tests -- "--browser=C:\...\msedge.exe" build\host\PDM.NativeHost.exe  # Windows
 ```
 
-With `--app=dist\PDM.exe` in place of the helper's path, 7 tests operate the finished program instead. They use the folders
-and registry entries of the account they run in and therefore refuse to start where PDM is installed or was used before;
-they are meant for build servers.
+With `--app=dist\PDM-Setup.exe` in place of the helper's path, 13 tests operate the finished program instead, from setup to
+uninstall. With `--published=<PDM-Setup.exe of the newest release>` two more follow: the update from that release to this
+version while a download runs, and the update from this version to that release through "Check now". They use the folders and
+registry entries of the account they run in and therefore refuse to start where PDM is installed or was used before; they are
+meant for build servers.
 
 `.github/workflows/browser.yml` runs both with the Edge that is part of the Windows runner, on every change of the code.
 

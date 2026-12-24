@@ -31,6 +31,8 @@ internal sealed class UpdateService
     private int _postponed;
     private bool _toolsBusy;
     private bool _busy;
+    /// <summary>The window in which "Check now" was pressed, and where it shows how the check is going.</summary>
+    private (Window? Owner, Action<string>? Status)? _asked;
     private (UpdateInfo Info, string Path)? _pending;
 
     public UpdateService(PdmApp app)
@@ -101,32 +103,37 @@ internal sealed class UpdateService
     /// <summary>Looks for a newer release; downloads it; installs when idle (or asks, when interactive).</summary>
     public async Task CheckAsync(bool interactive, Window? owner = null, Action<string>? status = null)
     {
+        void Say(string text) => _asked?.Status?.Invoke(text);
+        if (interactive)
+        {
+            _asked = (owner, status); // also when the automatic check is at work: from now on it reports to this window
+            Say(Loc.T("UpdChecking"));
+        }
         if (_busy) return;
         var exe = CurrentExe;
         if (exe == null || StagedPath is not { } staged) return;
         _busy = true;
         try
         {
-            status?.Invoke(Loc.T("UpdChecking"));
             var info = await Task.Run(() => UpdateClient.CheckAsync(AppPaths.Version, CancellationToken.None));
             if (info == null)
             {
-                status?.Invoke(Loc.F("UpdUpToDate", AppPaths.Version));
+                Say(Loc.F("UpdUpToDate", AppPaths.Version));
                 return;
             }
             if (_pending?.Info.Version != info.Version || !File.Exists(staged)) // otherwise it only waits for a good moment
             {
                 Log.Info($"Update {info.Version} found");
                 _pending = null;
-                var progress = new Progress<double>(p => status?.Invoke(Loc.F("UpdDownloading", info.Version, p)));
+                var progress = new Progress<double>(p => Say(Loc.F("UpdDownloading", info.Version, p)));
                 await Task.Run(() => UpdateClient.DownloadAsync(info, staged, progress, CancellationToken.None));
                 _pending = (info, staged);
             }
-            status?.Invoke(Loc.F("UpdReady", info.Version));
-            if (interactive)
+            Say(Loc.F("UpdReady", info.Version));
+            if (_asked is { } asked)
             {
-                if (Ui.Confirm(owner, Loc.F("UpdAskRestart", info.Version), "PDM")) await ApplyAsync(asked: true);
-                else _idleTimer.Start();
+                if (Ui.Confirm(asked.Owner, Loc.F("UpdAskRestart", info.Version), "PDM")) await ApplyAsync(asked: true);
+                else if (_app.Settings.AutoUpdate) _idleTimer.Start(); // not now: when it disturbs nothing
             }
             else
             {
@@ -137,16 +144,17 @@ internal sealed class UpdateService
         catch (HttpRequestException ex) when (ex.StatusCode is System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.TooManyRequests)
         {
             Log.Warn("Update check: GitHub rate limit");
-            status?.Invoke(Loc.T("UpdBusy"));
+            Say(Loc.T("UpdBusy"));
         }
         catch (Exception ex)
         {
             Log.Error("Update failed", ex);
-            status?.Invoke(Loc.F("UpdFailed", ex.Message));
+            Say(Loc.F("UpdFailed", ex.Message));
         }
         finally
         {
             _busy = false;
+            _asked = null;
         }
     }
 

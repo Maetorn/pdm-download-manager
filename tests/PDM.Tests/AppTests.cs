@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Win32;
 using PDM.Core;
 using PDM.Core.Engine;
@@ -13,8 +14,9 @@ namespace PDM.Tests;
 
 /// <summary>
 /// The finished program with a real browser ("--browser=path of the browser --app=path of PDM-Setup.exe"), from setting it up
-/// to removing it; PDM's windows are operated from outside, like a user does. PDM uses its normal folders, so this only
-/// starts where it has never been used: on a build server.
+/// to removing it; PDM's windows are operated from outside, like a user does. With "--published=PDM-Setup.exe of the newest
+/// release" also the updates from that release and to it. PDM uses its normal folders, so this only starts where it has never
+/// been used: on a build server.
 /// </summary>
 internal static partial class Program
 {
@@ -23,7 +25,7 @@ internal static partial class Program
     private static string _setupExe = "";
     private static string InstalledExe => Path.Combine(AppPaths.InstallDir, "PDM.exe");
 
-    private static async Task RunAppTestsAsync(string browserExe, string setupExe)
+    private static async Task RunAppTestsAsync(string browserExe, string setupExe, string? published)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("PDM.exe needs Windows");
         AppPaths.DataRootOverride = null;
@@ -37,13 +39,19 @@ internal static partial class Program
         };
         settings.Normalize();
         Store.SaveSettings(settings);
+        RealBrowser? browser = null;
+        async Task StartBrowserAsync(string its)
+        {
+            browser?.Dispose();
+            (var profile, _keptFolder) = NewProfile(Path.Combine(folder, its));
+            browser = _browser = await RealBrowser.StartAsync(browserExe, profile, Path.Combine(AppPaths.DataRoot, "extension"), _srv.Base);
+        }
         try
         {
             await RunAsync("PDM-Setup.exe: sets PDM up for this user and starts it; extension and helper are in place", TestAppSetup);
             await RunAsync("PDM.exe with an address: opens the window in the PDM that is running", TestAppAddress);
             await RunAsync("PDM.exe: starts in the tray", TestAppStart);
-            (var profile, _keptFolder) = NewProfile(folder);
-            using var browser = _browser = await RealBrowser.StartAsync(browserExe, profile, Path.Combine(AppPaths.DataRoot, "extension"), _srv.Base);
+            await StartBrowserAsync("first");
             await RunAsync("PDM.exe: click in the browser → PDM's window → Download → fetched through the browser, a site only it reaches", TestAppHandOver);
             await RunAsync("PDM.exe: a site PDM reaches → its own connection", TestAppOwnConnection);
             await RunAsync("PDM.exe: link cancelled twice → the browser downloads it itself the third time", TestAppCancelledTwice);
@@ -54,9 +62,32 @@ internal static partial class Program
             await RunAsync("Uninstall, settings kept: nothing else stays, also when the last message is open for a while; the browser goes on without PDM", () => TestAppUninstall(everything: false));
             await RunAsync("Set up once more: settings are back, the browser's extension works again", TestAppSetupOnceMore);
             await RunAsync("Uninstall with settings: nothing stays", () => TestAppUninstall(everything: true));
+
+            if (published == null) return;
+            const string from = "Update from the newest release to this version: goes on with a running download; the extension loads its new files and lends its browser";
+            const string to = "Update from this version to the newest release: found, checked, installed as soon as no window is open";
+            if (!File.Exists(published))
+            {
+                Skip(from, "no release to start from");
+                Skip(to, "no release to update to");
+                return;
+            }
+            (settings.AutoUpdate, settings.MinimizeToTray) = (true, true); // as a user has it
+            Store.SaveSettings(settings);
+            await RunAsync(from, () => TestAppTakesOver(Path.GetFullPath(published), () => StartBrowserAsync("second")));
+            await RunAsync(to, () => TestAppUpdate(Path.GetFullPath(published)));
+            try
+            {
+                StartApp("--uninstall");
+                await AnswerAsync(SetupTitle, "Yes", "Uninstall PDM?");
+                await AnswerAsync(SetupTitle, "Yes", "Also delete settings");
+                await AnswerAsync(SetupTitle, "OK", "PDM was removed");
+            }
+            catch (Exception ex) { Note("PDM stays on this PC: " + ex.Message); }
         }
         finally
         {
+            browser?.Dispose();
             foreach (var p in AppProcesses()) p.Kill();
         }
     }
@@ -89,11 +120,11 @@ internal static partial class Program
     }
 
     /// <summary>
-    /// Waits for a window of PDM (until <paramref name="text"/> can be read in it), ticks the box <paramref name="tick"/>, presses
-    /// one of its buttons and waits until the window is closed, or not when it <paramref name="stays"/>. Returns what could be
-    /// read in it before. Uses Windows' interface for screen readers.
+    /// Waits for a window of PDM (until <paramref name="text"/> can be read in it), opens its <paramref name="tab"/>, ticks the box
+    /// <paramref name="tick"/>, presses one of its buttons and waits until the window is closed, or not when it
+    /// <paramref name="stays"/>. Returns what could be read in it before. Uses Windows' interface for screen readers.
     /// </summary>
-    private static async Task<string> PressAsync(string window, string button, string text = "", string tick = "", bool stays = false)
+    private static async Task<string> PressAsync(string window, string button, string text = "", string tab = "", string tick = "", bool stays = false, int seconds = 40)
     {
         const string script = """
             $ProgressPreference = 'SilentlyContinue'
@@ -102,18 +133,32 @@ internal static partial class Program
             $element = [Windows.Automation.AutomationElement]
             $type = [Windows.Automation.ControlType]
             function Where-It($property, $value) { [Windows.Automation.PropertyCondition]::new($property, $value) }
-            function Find-Window($condition) { $element::RootElement.FindFirst([Windows.Automation.TreeScope]::Children, $condition) }
+            $children = [Windows.Automation.TreeScope]::Children
+            $all = [Windows.Automation.Condition]::TrueCondition
+            $windows = Where-It ($element::ControlTypeProperty) ($type::Window)
+            # A window that belongs to another one is found inside that one.
+            function Find-Window($condition) {
+              for ($level = @($element::RootElement); $level; $level = @($level | ForEach-Object { $_.FindAll($children, $windows) })) {
+                foreach ($in in $level) { if ($found = $in.FindFirst($children, [Windows.Automation.AndCondition]::new($windows, $condition))) { return $found } }
+              }
+            }
             function Find-All($in, $what) {
               $in.FindAll([Windows.Automation.TreeScope]::Descendants, (Where-It ($element::ControlTypeProperty) $what)) | Where-Object { -not $_.Current.IsOffscreen }
             }
             function Get-Mark($box) { if ($box.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -eq 'On') { '[x]' } else { '[ ]' } }
             $seen = '(window did not appear)'
-            $end = (Get-Date).AddSeconds(40)
+            $end = (Get-Date).AddSeconds($env:PDM_WAIT)
             while ((Get-Date) -lt $end) {
               Start-Sleep -Milliseconds 100
               try {
                 $w = Find-Window (Where-It ($element::NameProperty) $env:PDM_WINDOW)
                 if (-not $w) { continue }
+                if ($env:PDM_TAB) {
+                  $page = Find-All $w ($type::TabItem) | Where-Object { $_.Current.Name -eq $env:PDM_TAB } | Select-Object -First 1
+                  if (-not $page) { $seen = "(no tab '$env:PDM_TAB')"; continue }
+                  $page = $page.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern)
+                  if (-not $page.Current.IsSelected) { $page.Select(); continue }
+                }
                 $boxes = @(Find-All $w ($type::CheckBox))
                 $seen = (@(Find-All $w ($type::Text) | ForEach-Object { $_.Current.Name }) + @($boxes | ForEach-Object { "$(Get-Mark $_) $($_.Current.Name)" })) -join ' | '
                 if (-not $seen.Contains([string]$env:PDM_TEXT)) { continue }
@@ -126,26 +171,59 @@ internal static partial class Program
                 }
                 $handle = $w.Current.NativeWindowHandle
                 $b.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-                while (-not $env:PDM_STAYS -and (Find-Window (Where-It ($element::NativeWindowHandleProperty) $handle))) { Start-Sleep -Milliseconds 100 }
+                $closed = $env:PDM_STAYS
+                while (-not $closed) {
+                  Start-Sleep -Milliseconds 100
+                  try { $closed = -not (Find-Window (Where-It ($element::NativeWindowHandleProperty) $handle)) } catch { } # it is just closing
+                }
                 [Console]::Out.Write($seen)
                 exit 0
               } catch { $problem = $_ }
             }
-            $open = @($element::RootElement.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name }) -join ' | '
+            $open = @($element::RootElement.FindAll($children, $all) | ForEach-Object { $_.Current.Name; $_.FindAll($children, $windows) | ForEach-Object { '> ' + $_.Current.Name } }) -join ' | '
             [Console]::Out.Write("$seen $problem; open windows: $open")
             exit 1
             """;
         var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
         {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8,
-            Environment = { ["PDM_WINDOW"] = window, ["PDM_BUTTON"] = button, ["PDM_TEXT"] = text, ["PDM_TICK"] = tick, ["PDM_STAYS"] = stays ? "1" : "" },
+            Environment = { ["PDM_WINDOW"] = window, ["PDM_BUTTON"] = button, ["PDM_TEXT"] = text, ["PDM_TAB"] = tab, ["PDM_TICK"] = tick, ["PDM_STAYS"] = stays ? "1" : "", ["PDM_WAIT"] = seconds.ToString() },
         };
         foreach (var a in new[] { "-NoProfile", "-NonInteractive", "-EncodedCommand", Convert.ToBase64String(Encoding.Unicode.GetBytes(script)) }) psi.ArgumentList.Add(a);
         using var p = Process.Start(psi)!;
         var (output, errors) = (p.StandardOutput.ReadToEndAsync(), p.StandardError.ReadToEndAsync());
-        await p.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(70));
+        await p.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(seconds + 30));
         Assert(p.ExitCode == 0, $"'{button}' in '{window}'{(text.Length > 0 ? $" with '{text}'" : "")}; seen: {await output} {await errors}");
         return await output;
+    }
+
+    /// <summary>
+    /// Waits for one of Windows' own message boxes, in which <paramref name="text"/> can be read, presses one of its buttons and
+    /// waits until it is closed.
+    /// </summary>
+    private static async Task AnswerAsync(string title, string button, string text, double seconds = 40)
+    {
+        var seen = "(message did not appear)";
+        for (var end = DateTime.UtcNow.AddSeconds(seconds); DateTime.UtcNow < end; await Task.Delay(100))
+            for (IntPtr box = default; (box = FindWindowExW(default, box, "#32770", title)) != default;)
+            {
+                List<(IntPtr Handle, string Text)> parts = [];
+                for (IntPtr part = default; (part = FindWindowExW(box, part, null, null)) != default;) parts.Add((part, TextOf(part)));
+                seen = string.Join(" | ", parts.Select(p => p.Text));
+                var pressed = parts.FirstOrDefault(p => p.Text.Replace("&", "") == button).Handle;
+                if (pressed == default || !seen.Contains(text)) continue;
+                PostMessageW(box, 0x111 /* WM_COMMAND */, GetDlgCtrlID(pressed), pressed);
+                Assert(await Until(() => !IsWindow(box), 20), $"closed by '{button}': {seen}");
+                return;
+            }
+        throw new Exception($"'{button}' in the message '{title}' with '{text}'; seen: {seen}");
+    }
+
+    private static string TextOf(IntPtr window)
+    {
+        var text = new char[1024];
+        SendMessageTimeoutW(window, 0xD /* WM_GETTEXT */, text.Length, text, 2 /* SMTO_ABORTIFHUNG */, 2000, out var length);
+        return new string(text, 0, (int)length);
     }
 
     /// <summary>The download as PDM keeps it in its list, when it is done.</summary>
@@ -180,15 +258,16 @@ internal static partial class Program
     private static object? UninstallCommand => UserSetting(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\PDM", "UninstallString");
 
     /// <summary>Runs PDM-Setup.exe up to "Setup complete". Returns what it offered.</summary>
-    private static async Task<string> SetUpAsync(string tick = "")
+    private static async Task<string> SetUpAsync(string? exe = null, string tick = "")
     {
-        using (Process.Start(new ProcessStartInfo(_setupExe) { UseShellExecute = false })) { }
+        exe ??= _setupExe;
+        using (Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false })) { }
         var offered = await PressAsync(SetupTitle, "Install", tick: tick, stays: true);
         await PressAsync(SetupTitle, "Launch PDM", "Setup complete.");
         await AnswersAsync();
         Assert(await Until(() => FindWindowW(null, MainTitle) != default, 20), "main window");
         Eq(1, AppProcesses().Length, "PDM runs once");
-        Eq(Sha(_setupExe), Sha(InstalledExe), "PDM.exe");
+        Eq(Sha(exe), Sha(InstalledExe), "PDM.exe");
         // The extension's folder appears complete, at once.
         Assert(await Until(() => NativeHostRegistration.IsRegistered() && File.Exists(Path.Combine(AppPaths.DataRoot, "extension", "manifest.json")), 30), "extension and helper");
         Eq($"\"{InstalledExe}\" --uninstall", UninstallCommand, "in the list of installed apps");
@@ -232,11 +311,11 @@ internal static partial class Program
     private static async Task TestAppUninstall(bool everything)
     {
         StartApp("--uninstall");
-        await PressAsync(SetupTitle, "Yes", "Uninstall PDM?");
-        await PressAsync(SetupTitle, everything ? "Yes" : "No", "Also delete settings");
+        await AnswerAsync(SetupTitle, "Yes", "Uninstall PDM?");
+        await AnswerAsync(SetupTitle, everything ? "Yes" : "No", "Also delete settings");
         Assert(await Until(() => UninstallCommand == null, 30), "still in the list of installed apps");
         await Task.Delay(5000); // the user reads the last message
-        await PressAsync(SetupTitle, "OK", "PDM was removed");
+        await AnswerAsync(SetupTitle, "OK", "PDM was removed");
         string[] stay = everything ? [] : [AppPaths.DataRoot, AppPaths.DataDir, AppPaths.LogDir];
         string[] Left() => [.. new[] { AppPaths.InstallDir, AppPaths.DataRoot }.Where(Directory.Exists).SelectMany(d => Entries(d).Prepend(d)).Except(stay)];
         static string[] Entries(string folder) { try { return Directory.GetFileSystemEntries(folder); } catch (DirectoryNotFoundException) { return []; } }
@@ -254,11 +333,11 @@ internal static partial class Program
 
     private static async Task TestAppAddress()
     {
-        var url = $"{_srv.BaseLocalhost}/file/1000000/typed.zip";
+        var url = $"{_srv.BaseLocalhost}/file/2000000/typed.zip";
         StartApp(url);
         await PressAsync("New Download", "Download", "MB");
         var item = await DownloadedAsync(url);
-        Eq(TestServer.ExpectedSha(1_000_000), Sha(item.FullPath), "sha256");
+        Eq(TestServer.ExpectedSha(2_000_000), Sha(item.FullPath), "sha256");
         await PressAsync(DoneWindow, "Close");
         Assert(await Until(() => AppProcesses().Length == 1, 10), "PDM runs once");
     }
@@ -275,11 +354,20 @@ internal static partial class Program
 
     private static async Task TestAppHandOver()
     {
-        const int size = 20_000_000;
-        const string site = "http://blocked.test";
         var answer = await AskHelperAsync();
         Assert(answer.Contains("\"ok\":true"), "the extension asks PDM: " + answer);
+        await FetchedThroughBrowserAsync();
+    }
+
+    /// <summary>A click on a file of a site that only the browser reaches.</summary>
+    private static async Task FetchedThroughBrowserAsync()
+    {
+        const int size = 20_000_000;
+        const string site = "http://blocked.test";
         var path = $"/file/{size}/by%20click.zip?mode=cookie";
+        var folder = Path.Combine(_work, "app");
+        var saved = Path.Combine("saved by PDM", "Compressed", "by click.zip");
+        if (Directory.Exists(Path.GetDirectoryName(Path.Combine(folder, saved)))) File.Delete(Path.Combine(folder, saved));
         var page = await _browser.OpenAsync(site + "/site/index.html");
         await _browser.RunAsync(page, "document.cookie = 'session=abc; path=/'");
         await ClickAsync(page, path);
@@ -288,7 +376,7 @@ internal static partial class Program
         Assert(item.ViaBrowser, "through the browser");
         Note($"through {RelayHub.NameOf(item.BrowserId) ?? item.BrowserId}");
         Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256");
-        Eq(Path.Combine("saved by PDM", "Compressed", "by click.zip"), Path.GetRelativePath(Path.Combine(_work, "app"), item.FullPath), "saved as");
+        Eq(saved, Path.GetRelativePath(folder, item.FullPath), "saved as");
         Eq("", KeptByBrowser(), "the browser's own copy");
         await PressAsync(DoneWindow, "Close");
     }
@@ -357,9 +445,126 @@ internal static partial class Program
         Eq(0, AppProcesses().Length, "PDM stays closed");
     }
 
+    // ---------------- updates ----------------
+
+    private static string VersionOf(string exe) => FileVersionInfo.GetVersionInfo(exe).FileVersion ?? "";
+    private static string ExtensionManifest => Path.Combine(AppPaths.DataRoot, "extension", "manifest.json");
+    private static string VersionIn(string manifest) => JsonDocument.Parse(manifest).RootElement.GetProperty("version").GetString()!;
+
+    /// <summary>The PDM that ran has ended, another one runs in the tray and has cleaned up.</summary>
+    private static async Task ChangedAsync(Process before, double seconds)
+    {
+        Assert(await Until(() => before.HasExited, seconds), "the old PDM has ended");
+        await AnswersAsync();
+        Assert(await Until(() => AppProcesses().Length == 1 && !File.Exists(InstalledExe + ".old"), 20), "one PDM, without leftovers");
+        Eq(IntPtr.Zero, FindWindowW(null, MainTitle), "no window");
+        Assert(NativeHostRegistration.IsRegistered(), "registered with the browsers");
+    }
+
+    /// <summary>Waits until a script in the extension's background returns this.</summary>
+    private static async Task ExtensionSaysAsync(string expected, string script)
+    {
+        var said = "";
+        for (var end = DateTime.UtcNow.AddSeconds(20); said != expected && DateTime.UtcNow < end; await Task.Delay(200))
+            try
+            {
+                if (await _browser.BackgroundAsync() is not { } background) continue;
+                said = (await _browser.RunAsync(background, script)).ToString();
+                await _browser.DetachAsync(background);
+            }
+            catch (Exception ex) when (ex is not TimeoutException) { } // it is just being replaced
+        Eq(expected, said, "the extension: " + script);
+    }
+
+    /// <summary>PDM's answer to the next click tells the extension that there are newer files; it loads them by itself.</summary>
+    private static async Task ExtensionReloadsAsync()
+    {
+        await ClickAsync(await OpenSiteAsync(), "/file/3000000/tells.zip?mode=cookie");
+        await PressAsync(AskWindow, "Cancel");
+        await ExtensionSaysAsync(VersionIn(await File.ReadAllTextAsync(ExtensionManifest)), "chrome.runtime.getManifest().version");
+    }
+
+    private static async Task<string> OpenSiteAsync()
+    {
+        var page = await _browser.OpenAsync($"{_srv.BaseLocalhost}/site/index.html");
+        await _browser.RunAsync(page, "document.cookie = 'session=abc; path=/'");
+        return page;
+    }
+
+    private static async Task TestAppTakesOver(string published, Func<Task> startBrowser)
+    {
+        await SetUpAsync(published);
+        Note("from " + VersionOf(InstalledExe));
+        // Test builds have a low version number; the extension of the release must take this one for the newer one. With its own
+        // number changed it finds the release's PDM newer, too, and loads its files again at once. A click then would be lost.
+        var manifest = await File.ReadAllTextAsync(ExtensionManifest);
+        await File.WriteAllTextAsync(ExtensionManifest, Regex.Replace(manifest, "(\"version\": *)\"[^\"]*\"", "$1\"0.0.1\""));
+        await startBrowser();
+        await ExtensionSaysAsync(VersionIn(manifest), "chrome.storage.local.get('reloadTried').then((s) => s.reloadTried)");
+        await Task.Delay(3000);
+        await ExtensionSaysAsync("0.0.1", "chrome.runtime.getManifest().version");
+        const string path = "/file/6000000/across.zip?mode=cookie,crawl";
+        await ClickAsync(await OpenSiteAsync(), path);
+        await PressAsync(AskWindow, "Download");
+        await Until(() => _srv.BytesServed > 1_000_000, 20);
+
+        // What the updater of the release does with the file it has downloaded and checked.
+        using var before = AppProcesses().Single();
+        File.Move(InstalledExe, InstalledExe + ".old");
+        File.Copy(_setupExe, InstalledExe);
+        StartApp("--wait-pid", before.Id.ToString(), "--updated", "--tray");
+        StartApp("--exit");
+        await ChangedAsync(before, 30);
+        Eq(VersionOf(_setupExe), VersionOf(InstalledExe), "version");
+
+        var item = await DownloadedAsync(_srv.BaseLocalhost + path);
+        Eq(TestServer.ExpectedSha(6_000_000), Sha(item.FullPath), "sha256");
+        await PressAsync(DoneWindow, "Close");
+        await ExtensionReloadsAsync();
+        Assert(File.Exists(Path.Combine(AppPaths.DataRoot, "extension", "relay.js")), "the extension's new files");
+        await FetchedThroughBrowserAsync();
+    }
+
+    private static async Task TestAppUpdate(string published)
+    {
+        using var before = AppProcesses().Single();
+        StartApp(); // shows its window
+        await PressAsync(MainTitle, "Settings", stays: true);
+        await PressAsync("Settings", "Check now", tab: "Updates", stays: true);
+        Assert(await Until(() => Logged("Update "), 30), "GitHub answers");
+        if (Logged("GitHub rate limit")) throw new SkippedException("GitHub answers no more questions from this build server's address for now");
+        await AnswerAsync("PDM", "No", "Restart and update now?", seconds: 90);
+        await PressAsync("Settings", "Cancel");
+        var sw = Stopwatch.StartNew();
+        PostMessageW(FindWindowW(null, MainTitle), 0x10 /* WM_CLOSE */, 0, 0); // into the tray
+        await ChangedAsync(before, 90);
+        Note($"{sw.Elapsed.TotalSeconds:F0} s after its last window was closed: {VersionOf(InstalledExe)}");
+        Eq(Sha(published), Sha(InstalledExe), "PDM.exe");
+        await ExtensionReloadsAsync();
+    }
+
+    /// <summary>PDM has written this down.</summary>
+    private static bool Logged(string text) => Directory.GetFiles(AppPaths.LogDir, "*.log").Any(file =>
+    {
+        using var reader = new StreamReader(new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+        return reader.ReadToEnd().Contains(text);
+    });
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern IntPtr FindWindowW(string? className, string title);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string? className, string? title);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool IsWindow(IntPtr window);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern int GetDlgCtrlID(IntPtr window);
+
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern bool PostMessageW(IntPtr window, uint message, nint wParam, nint lParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern nint SendMessageTimeoutW(IntPtr window, uint message, nint wParam, [Out] char[] lParam, uint flags, uint timeout, out nint result);
 }

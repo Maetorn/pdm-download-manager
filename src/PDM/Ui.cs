@@ -58,6 +58,7 @@ internal static class Ui
         var b = new Button { Content = sp, Padding = new Thickness(8, 6, 8, 4), Margin = new Thickness(2), MinWidth = 64, BorderThickness = new Thickness(0), ToolTip = caption };
         b.SetResourceReference(Control.BackgroundProperty, Theme.Panel);
         b.SetResourceReference(Control.BorderBrushProperty, Theme.Panel);
+        System.Windows.Automation.AutomationProperties.SetName(b, caption); // screen readers would only say "button"
         b.Click += click;
         return b;
     }
