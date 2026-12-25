@@ -162,6 +162,12 @@ internal static class UiTour
         await ShowShot(new CompleteWindow(app, done), "complete");
         await ShowShot(new ConvertWindow(app, [done], ConvertTarget.Mp3), "convert", 800);
         await ShowShot(new CountdownWindow(app, PostQueueAction.Sleep), "countdown");
+        // Unpacking or converting that begins during the countdown must not be cut off.
+        var countdown = new CountdownWindow(app, PostQueueAction.Sleep);
+        countdown.Show();
+        using (app.Manager.StartFileWork()) await Task.Delay(3000);
+        if (countdown.IsVisible) Report.AppendLine("countdown\tSTAYS OPEN\twhile PDM unpacks or converts");
+        countdown.Close();
         await ShowShot(new ExtensionGuideWindow(), "extension-guide");
         await ShowShot(new SetupWindow(), "setup");
     }

@@ -1,0 +1,287 @@
+using System.Diagnostics;
+using System.Text.RegularExpressions;
+using PDM.Core;
+using PDM.Core.Engine;
+using PDM.Core.Models;
+
+namespace PDM.Tests;
+
+/// <summary>What the download list must never do: lose progress, mix up files, start too much, report too early.</summary>
+internal static partial class Program
+{
+    /// <summary>A download list with its own thread, as in the app. <see cref="Do(Action{DownloadManager})"/> is a click in one of its windows.</summary>
+    private sealed class TestList : IDisposable
+    {
+        private readonly TestContext _context = new();
+        public DownloadManager Manager { get; }
+        public string Folder => Manager.Settings.DownloadFolder;
+
+        public TestList(string folder, int atOnce = 3, int connections = 4)
+        {
+            var settings = new AppSettings { DownloadFolder = Path.Combine(_work, folder), MaxConcurrentDownloads = atOnce, ProxyMode = ProxyMode.None, AutoRetry = false };
+            settings.Normalize();
+            settings.UseCategoryFolders = false; // everything in one folder
+            Manager = new DownloadManager(settings, _context) { EngineOptionsOverride = () => new EngineOptions { Connections = connections, RetryDelayScale = 0.05 } };
+        }
+
+        public T Do<T>(Func<DownloadManager, T> act) => _context.Do(() => act(Manager));
+        public void Do(Action<DownloadManager> act) => _context.Do(() => act(Manager));
+
+        public DownloadItem Add(string url, bool start = true) => Do(m => m.Add(new AddRequest { Url = url, StartNow = start, Folder = Folder }));
+
+        /// <summary>Downloads until a part of the file is there, then pauses.</summary>
+        public async Task<DownloadItem> AddHalfAsync(string url, long bytes)
+        {
+            var item = Add(url);
+            Assert(await Until(() => item.DownloadedBytes >= bytes, 30), $"some of it is there: {item.Status} {item.Error} {item.DownloadedBytes}");
+            Do(m => m.Pause(item));
+            await Reaches(item, DownloadStatus.Paused);
+            return item;
+        }
+
+        public async Task Reaches(DownloadItem item, DownloadStatus status, double seconds = 60) =>
+            Assert(await Until(() => item.Status == status || item.Status == DownloadStatus.Error, seconds) && item.Status == status, $"{item.FileName} {status}: {item.Status} {item.Error}");
+
+        /// <summary>How long the list's thread was busy since the last reset, in all and at most without a pause.</summary>
+        public (TimeSpan Busy, TimeSpan Longest) Load() => (_context.Busy, _context.Longest);
+
+        public void ResetLoad()
+        {
+            _context.Do(() => { }); // what was asked for before has been counted by then
+            _context.Do(() => (_context.Busy, _context.Longest) = (default, default));
+        }
+
+        public string[] PartialFiles => Directory.Exists(Folder) ? Directory.GetFiles(Folder, "*.pdmdl") : [];
+
+        public void Dispose()
+        {
+            Do(m => m.PauseAll());
+            Manager.Dispose();
+        }
+    }
+
+    private static async Task TestSameName()
+    {
+        const long size = 24L * 1024 * 1024;
+        using var list = new TestList("same-name");
+        string Url(string site, string mode = "slow") => $"{_srv.Base}/file/{size}/{site}/setup.exe?mode={mode}";
+        var first = await list.AddHalfAsync(Url("a"), size / 4);
+        var kept = first.DownloadedBytes;
+        Assert(kept < size, "not finished yet");
+
+        // Another file of the same name for later, then removed from the list again.
+        var later = list.Add(Url("b"), start: false);
+        list.Do(m => m.Remove(later, deleteFile: false));
+        Eq(1, list.PartialFiles.Length, "partial files after another download of the same name was removed");
+
+        // Another one of the same name, downloaded.
+        var second = list.Add(Url("c", "etag2"));
+        await list.Reaches(second, DownloadStatus.Completed);
+        Eq(TestServer.ExpectedSha(size, 2), Sha(second.FullPath), "sha256 of the second");
+        Eq(1, list.PartialFiles.Length, "partial files after another download of the same name was started");
+
+        // One that is finished and whose file is gone, downloaded again.
+        File.Delete(second.FullPath);
+        list.Do(m => m.Restart([second]));
+        Assert(await Until(() => second.Status != DownloadStatus.Completed || second.DownloadedBytes == 0, 5), "starts again");
+        await list.Reaches(second, DownloadStatus.Completed);
+        Eq(1, list.PartialFiles.Length, "partial files after a finished download of the same name was downloaded again");
+
+        _srv.ResetCounters();
+        list.Do(m => m.Resume(first));
+        await list.Reaches(first, DownloadStatus.Completed);
+        Eq(TestServer.ExpectedSha(size), Sha(first.FullPath), "sha256 of the first");
+        Assert(_srv.BytesServed < size - kept + 4 * 1024 * 1024, $"goes on with the {kept / 1e6:F1} MB it had; loaded {_srv.BytesServed / 1e6:F1} of {size / 1e6:F1} MB");
+        Assert(first.FullPath != second.FullPath, "two files");
+        Eq(0, list.PartialFiles.Length, "nothing left over");
+    }
+
+    private static async Task TestSameServerName()
+    {
+        using var list = new TestList("same-server-name", atOnce: 12, connections: 2);
+        var items = list.Do(m => Enumerable.Range(0, 12).Select(i => m.Add(new AddRequest { Url = $"{_srv.Base}/file/{2_000_000 + i}/{i}?mode=name" })).ToList());
+        Assert(await Until(() => items.All(i => i.FileName.StartsWith("na", StringComparison.Ordinal)), 20), "names from the server");
+        Eq(items.Count, items.Select(i => i.FileName).Distinct(StringComparer.OrdinalIgnoreCase).Count(), "different names in the list from the start");
+        foreach (var item in items) await list.Reaches(item, DownloadStatus.Completed);
+        for (var i = 0; i < items.Count; i++) Eq(TestServer.ExpectedSha(2_000_000 + i), Sha(items[i].FullPath), "sha256 of " + items[i].FileName);
+        Eq(items.Count, items.Select(i => i.FullPath).Distinct(StringComparer.OrdinalIgnoreCase).Count(), "different names");
+        Eq(0, list.PartialFiles.Length, "nothing left over");
+    }
+
+    /// <summary>What a list looks like after years.</summary>
+    private static List<DownloadItem> OldRecords(int count) => Enumerable.Range(0, count).Select(i => new DownloadItem
+    {
+        Url = $"https://example.com/archive/{i}/some-longer-file-name-{i}.zip", FinalUrl = $"https://cdn.example.com/a/{i}/some-longer-file-name-{i}.zip?token={i:x32}",
+        PageUrl = "https://example.com/archive/index.html", Referrer = "https://example.com/archive/index.html", FileName = $"some-longer-file-name-{i}.zip",
+        Folder = @"C:\Users\somebody\Downloads\Compressed", TotalBytes = 1_000_000 + i, DownloadedBytes = 1_000_000 + i, Status = DownloadStatus.Completed,
+        ContentType = "application/zip", ETag = "\"v1\"", CreatedAt = DateTime.Now.AddHours(-i), CompletedAt = DateTime.Now.AddHours(-i), QueueOrder = count - i,
+    }).ToList();
+
+    /// <summary>500 links at once with 10,000 finished downloads in the list: what a click on "Download" for all of them means.</summary>
+    private static async Task TestManyLinks()
+    {
+        const int records = 10_000, links = 500, atOnce = 3;
+        using var list = new TestList("many", atOnce);
+        list.Do(m => { foreach (var item in OldRecords(records)) m.Items.Add(item); });
+        var requests = Enumerable.Range(0, links).Select(i => new AddRequest { Url = $"{_srv.Base}/file/{20_000 + i}/{i}/part{i}.bin" }).ToList();
+
+        // The browser hands them over; the window compares them with the list; the user presses "Download".
+        var (handOver, saved, compare, download) = list.Do(m =>
+        {
+            var clock = Stopwatch.StartNew();
+            var pending = m.AddPending(requests);
+            var saved = m.SaveAtOnce();
+            var handOver = clock.Elapsed;
+            clock.Restart();
+            var known = m.Duplicates(pending);
+            Assert(requests.All(r => known(r.Url) == null) && known(m.Items[^1].Url) == m.Items[^1], "which are in the list already");
+            var compare = clock.Elapsed;
+            clock.Restart();
+            foreach (var r in requests) r.Folder = list.Folder;
+            m.AddAll(requests);
+            m.Remove(pending, deleteFiles: false);
+            return (handOver, saved, compare, clock.Elapsed);
+        });
+        Assert(await saved.WaitAsync(TimeSpan.FromSeconds(20)), "saved");
+        Eq(records + links, list.Manager.Items.Count, "in the list");
+        var items = list.Do(m => m.Items.Take(links).ToList());
+        var most = 0;
+        list.ResetLoad();
+        var run = Stopwatch.StartNew();
+        for (; run.Elapsed.TotalSeconds < 100 && !items.All(i => i.Status == DownloadStatus.Completed); await Task.Delay(5)) most = Math.Max(most, list.Do(m => items.Count(i => i.IsActive)));
+        Assert(items.All(i => i.Status == DownloadStatus.Completed), "all there: " + string.Join(", ", items.GroupBy(i => i.Status + " " + i.Error).Select(g => $"{g.Count()} {g.Key}")));
+        var (busy, longest) = list.Load();
+        Note($"hand-over {handOver.TotalMilliseconds:F0} ms, comparing with the list {compare.TotalMilliseconds:F0} ms, \"Download\" {download.TotalMilliseconds:F0} ms; " +
+             $"then {run.Elapsed.TotalSeconds:F1} s for {links} files: the window's thread was busy for {busy.TotalMilliseconds:F0} ms, at most {longest.TotalMilliseconds:F0} ms at a time");
+        Eq(atOnce, most, "at the same time in the list");
+        Assert(_srv.MaxConcurrent <= atOnce + 2, $"at the same time on the server: {_srv.MaxConcurrent}"); // it may still be busy with the end of one when the next begins
+        Assert(handOver.TotalMilliseconds < 1000 && compare.TotalMilliseconds < 500 && download.TotalMilliseconds < 1000, "quick enough for a window");
+        for (var i = 0; i < links; i += 50) Eq(TestServer.ExpectedSha(20_000 + i), Sha(Path.Combine(list.Folder, $"part{i}.bin")), "sha256");
+        Eq(0, list.PartialFiles.Length, "nothing left over");
+        await list.Do(m => m.SaveAtOnce());
+        Eq(records + links, Store.LoadDownloads().Count, "saved");
+
+        // "Download again" for ten of them, and all others out of the list.
+        var again = items.Take(10).ToList();
+        most = 0;
+        list.Do(m => { m.Restart(again); most = m.ActiveCount; });
+        Eq(atOnce, most, "at the same time after \"Download again\"");
+        foreach (var item in again) await list.Reaches(item, DownloadStatus.Completed);
+        var clear = Stopwatch.StartNew();
+        list.Do(m => m.Remove(m.Items.Except(again).ToList(), deleteFiles: false));
+        Note($"taking {records + links - 10:N0} out of the list: {clear.ElapsedMilliseconds} ms");
+        Eq(10, list.Manager.Items.Count, "left");
+    }
+
+    private static async Task TestQueueWaitsForBrowser()
+    {
+        using var list = new TestList("waits-for-browser", atOnce: 2);
+        var finished = 0;
+        list.Manager.QueueFinished += _ => finished++;
+        var relayed = list.Do(m => m.Add(new AddRequest { Url = "http://blocked.test/file/300000", BrowserId = FakeBrowser.Opera, ViaBrowser = true, StartNow = false }));
+        var last = list.Add($"{_srv.Base}/file/{24L * 1024 * 1024}?mode=slow", start: false);
+        list.Do(m => m.StartQueue());
+        Assert(await Until(() => DownloadManager.WaitsForBrowser(relayed), 30), "waits for its browser: " + relayed.Status + " " + relayed.Error);
+        await list.Reaches(last, DownloadStatus.Completed);
+        // Tried again without the browser: now the one that waits is also the last one that ends.
+        list.Do(m => m.StartQueue());
+        Assert(relayed.IsActive && await Until(() => DownloadManager.WaitsForBrowser(relayed), 30), "waits again: " + relayed.Status + " " + relayed.Error);
+        await Task.Delay(300);
+        Eq(0, finished, "\"queue finished\" while a download waits for the browser");
+        using var opera = FakeBrowser.Connect(list.Manager.Browsers, _srv);
+        await list.Reaches(relayed, DownloadStatus.Completed);
+        Assert(await Until(() => finished > 0), "finished when the browser is back");
+        await Task.Delay(300);
+        Eq(1, finished, "\"queue finished\"");
+    }
+
+    /// <summary>Lists from before 1.2.41 do not say which unfinished file is whose.</summary>
+    private static async Task TestOldList()
+    {
+        const long size = 24L * 1024 * 1024;
+        DownloadItem half, never;
+        using (var before = new TestList("old-list"))
+        {
+            half = await before.AddHalfAsync($"{_srv.Base}/file/{size}/old/setup.exe?mode=slow", size / 4);
+            never = before.Add($"{_srv.Base}/file/{size}/new/setup.exe?mode=slow", start: false);
+            Eq(half.FullPath, never.FullPath, "both are called the same");
+            await before.Do(m => m.ShutdownAsync());
+            File.Move(before.PartialFiles.Single(), half.FullPath + ".pdmdl");
+        }
+        var json = File.ReadAllText(Store.DownloadsPath);
+        var old = Regex.Replace(json, @"\s*""partFile"":\s*""[^""]*"",", "", RegexOptions.IgnoreCase);
+        Assert(old.Length < json.Length, "the list names the unfinished file");
+        File.WriteAllText(Store.DownloadsPath, old);
+
+        using var list = new TestList("old-list");
+        list.Do(m => m.Load());
+        list.Do(m => m.Remove(m.Items.Single(i => i.Id == never.Id), deleteFile: true));
+        Eq(1, list.PartialFiles.Length, "partial files after the other one was removed");
+        var again = list.Manager.Items.Single();
+        _srv.ResetCounters();
+        list.Do(m => m.Resume(again));
+        await list.Reaches(again, DownloadStatus.Completed);
+        Assert(_srv.BytesServed < size - half.DownloadedBytes + 4 * 1024 * 1024, $"goes on with the {half.DownloadedBytes / 1e6:F1} MB it had; loaded {_srv.BytesServed / 1e6:F1} of {size / 1e6:F1} MB");
+        Eq(TestServer.ExpectedSha(size), Sha(again.FullPath), "sha256");
+        Eq(0, list.PartialFiles.Length, "nothing left over");
+    }
+
+    /// <summary>Windows shuts down while a download that has got far already is just connecting again.</summary>
+    private static async Task TestSaveWhileConnecting()
+    {
+        const long size = 24L * 1024 * 1024;
+        using var list = new TestList("save-connecting");
+        var item = await list.AddHalfAsync($"{_srv.Base}/file/{size}?mode=slow", size / 4);
+        var kept = item.DownloadedBytes;
+        list.Do(m => m.RefreshUrl(item, $"{_srv.Base}/file/{size}?mode=hang"));
+        Assert(await Until(() => item.Status == DownloadStatus.Connecting), "connecting: " + item.Status);
+        list.Do(m => m.SaveNow());
+        var saved = Store.LoadDownloads().Single(i => i.Id == item.Id);
+        Eq(kept, saved.Segments.Sum(s => s.Position - s.Start), "saved progress");
+        Assert(File.Exists(saved.PartFile), "and its file");
+    }
+
+    /// <summary>Also while something else writes to it.</summary>
+    private static byte[] ReadOpenFile(string path)
+    {
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var bytes = new byte[file.Length];
+        file.ReadExactly(bytes);
+        return bytes;
+    }
+
+    /// <summary>PDM or the PC crashes just after a download had to start over: what is on the disk at that moment has to fit together.</summary>
+    private static async Task TestCrashAfterStartingOver()
+    {
+        const long size = 24L * 1024 * 1024;
+        foreach (var why in new[] { "the server has another file", "the partial file was deleted" })
+        {
+            var folder = "crash-" + why.Split(' ')[1];
+            var changed = why.Contains("server");
+            string Url(string mode) => $"{_srv.Base}/file/{size}/{folder}/disk.img?mode={mode}";
+            var list = new TestList(folder);
+            var item = await list.AddHalfAsync(Url("slow"), size / 2);
+            Eq(1, list.PartialFiles.Length, "partial files");
+            if (!changed) File.Delete(list.PartialFiles[0]);
+            _srv.ResetCounters();
+            list.Do(m => m.RefreshUrl(item, Url(changed ? "etag2,crawl" : "crawl")));
+            Assert(await Until(() => _srv.BytesServed > 100_000 && item.Status == DownloadStatus.Downloading, 20), $"{why}: loads again: {item.Status} {item.Error}");
+            // The list as the timer writes it a few times a minute, and the files, at this moment …
+            Assert(await list.Do(m => m.Save()).WaitAsync(TimeSpan.FromSeconds(20)), "saved");
+            var disk = Directory.GetFiles(list.Folder).Append(Store.DownloadsPath).ToDictionary(f => f, ReadOpenFile);
+            await list.Do(m => m.ShutdownAsync());
+            list.Dispose();
+            // … are what PDM finds when it starts after the crash.
+            foreach (var file in Directory.GetFiles(list.Folder)) File.Delete(file);
+            foreach (var (file, bytes) in disk) File.WriteAllBytes(file, bytes);
+            File.WriteAllText(Store.DownloadsPath, File.ReadAllText(Store.DownloadsPath).Replace("crawl", "slow"));
+            using var after = new TestList(folder);
+            after.Do(m => m.Load());
+            var again = after.Manager.Items.Single(i => i.Id == item.Id);
+            after.Do(m => m.Resume(again));
+            await after.Reaches(again, DownloadStatus.Completed);
+            Eq(TestServer.ExpectedSha(size, changed ? 2 : 0), Sha(again.FullPath), $"{why}: sha256 after the crash");
+            Eq(0, after.PartialFiles.Length, "nothing left over");
+        }
+    }
+}

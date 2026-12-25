@@ -56,6 +56,9 @@ internal static partial class Program
             await RunAsync("PDM.exe: a site PDM reaches → its own connection", TestAppOwnConnection);
             await RunAsync("PDM.exe: link cancelled twice → the browser downloads it itself the third time", TestAppCancelledTwice);
             await RunAsync("PDM.exe: idle in the tray", TestAppIdle);
+            await RunAsync("PDM.exe: the list cannot be written → the browser downloads the file itself, nothing stays in PDM; works again → PDM takes it", TestAppListNotWritten);
+            await RunAsync("PDM.exe: 500 links at once with 10,000 records → never more at once than allowed, the window goes on answering", TestAppManyLinks);
+            await RunAsync("PDM.exe: big files at full speed, one after another → memory stays, the window goes on answering, SHA-256", TestAppFullSpeed);
             await RunAsync("PDM.exe: not running → a click in the browser starts it", TestAppStartedByBrowser);
             await RunAsync("PDM.exe: closed by the user → stays closed, the browser downloads the file itself", TestAppClosedByUser);
             await RunAsync("PDM-Setup.exe again, while PDM runs: offers what is set now, replaces PDM", TestAppSetupAgain);
@@ -300,7 +303,7 @@ internal static partial class Program
     {
         await SetUpAsync();
         Eq("en", Store.LoadSettings().Language, "settings");
-        Assert(Store.LoadDownloads().Any(d => d.FileName == "by click.zip"), "list");
+        Assert(Store.LoadDownloads().Any(d => d.FileName == "wakes.zip"), "list");
         var page = await _browser.OpenAsync($"{_srv.BaseLocalhost}/site/index.html");
         await ClickAsync(page, "/file/3000000/again.zip");
         await PressAsync(AskWindow, "Cancel");
@@ -405,6 +408,173 @@ internal static partial class Program
         await ClickAsync(page, "/file/3000000/unwanted.zip");
         await KeptAsync("unwanted.zip", 3_000_000);
         Eq(IntPtr.Zero, FindWindowW(null, AskWindow), "PDM's window");
+        // "Download with PDM" in the browser's menu is a wish of its own.
+        await OpenPopupAsync(); // the extension may be asleep
+        var answer = await FromExtensionAsync($"{{ type: 'download', interactive: true, source: 'menu', items: [{{ url: '{_srv.BaseLocalhost}/file/3000000/unwanted.zip' }}] }}");
+        Assert(answer.Contains("\"ok\":true"), "asked for in the menu: " + answer);
+        await PressAsync(AskWindow, "Cancel");
+    }
+
+    private static async Task TestAppListNotWritten()
+    {
+        var url = $"{_srv.BaseLocalhost}/file/3000000/not%20noted.zip";
+        var page = await _browser.OpenAsync($"{_srv.BaseLocalhost}/site/index.html");
+        // What a virus scanner or a backup does, only longer.
+        FileStream Block() => new(Store.DownloadsPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using (Block())
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                await ClickAsync(page, url);
+                Assert(await Until(() => FindWindowW(null, AskWindow) != default, 20), "PDM's window");
+                await KeptAsync("not noted.zip", 3_000_000);
+                Assert(await Until(() => FindWindowW(null, AskWindow) == default, 10), "PDM's window has closed");
+            }
+        }
+        await ClickAsync(page, url); // that was not the user's "Cancel" twice
+        await PressAsync(AskWindow, "Download");
+        var item = await DownloadedAsync(url);
+        Eq(TestServer.ExpectedSha(3_000_000), Sha(item.FullPath), "sha256");
+        Eq("", KeptByBrowser(), "the browser's own copy");
+        Eq(1, Store.LoadDownloads().Count(i => i.Url == url), "in PDM's list");
+        await PressAsync(DoneWindow, "Close");
+
+        // PDM set to start without asking, slowly.
+        var usual = Store.LoadSettings();
+        var settings = Store.LoadSettings();
+        (settings.ShowDialogForBrowserDownloads, settings.SpeedLimitKBps) = (false, 300);
+        await StopAppAsync();
+        Store.SaveSettings(settings);
+        StartApp("--tray");
+        await AnswersAsync();
+        using (Block())
+        {
+            await ClickAsync(page, "/file/6000000/not%20asked.zip");
+            await KeptAsync("not asked.zip", 6_000_000);
+        }
+        using (var pdm = AppProcesses().Single())
+            Assert(await Until(() => { pdm.Refresh(); return pdm.MainWindowHandle == default; }, 10), "a window of PDM is still open: " + pdm.MainWindowTitle);
+        await StopAppAsync();
+        Eq(0, Store.LoadDownloads().Count(i => i.Url.Contains("asked")), "in PDM's list");
+        Eq(0, Directory.GetFiles(settings.DownloadFolder, "not asked*", SearchOption.AllDirectories).Length, "left in PDM's folder");
+        Store.SaveSettings(usual);
+        StartApp("--tray");
+        await AnswersAsync();
+    }
+
+    /// <summary>
+    /// Asks a window of PDM over and over whether it reacts: the longest it takes is how long a click can have to wait. (Pressing
+    /// a button from outside goes through the interface for screen readers, which keeps PDM busy for a moment, too.)
+    /// </summary>
+    private sealed class WindowWatch : IDisposable
+    {
+        private readonly Thread _thread;
+        private volatile bool _ended;
+        private long _longest;
+
+        public WindowWatch(IntPtr window)
+        {
+            _thread = new Thread(() =>
+            {
+                for (; !_ended; Thread.Sleep(5))
+                {
+                    var asked = Stopwatch.GetTimestamp();
+                    SendMessageTimeoutW(window, 0 /* WM_NULL */, 0, [], 0, 120_000, out _);
+                    var took = Stopwatch.GetElapsedTime(asked).Ticks;
+                    if (took > Interlocked.Read(ref _longest)) Interlocked.Exchange(ref _longest, took);
+                }
+            }) { IsBackground = true };
+            _thread.Start();
+        }
+
+        /// <summary>The longest since this was last asked, in milliseconds. From five seconds on Windows itself says "not responding".</summary>
+        public double Longest()
+        {
+            var longest = new TimeSpan(Interlocked.Exchange(ref _longest, 0)).TotalMilliseconds;
+            Assert(longest < 5000, $"the window did not react for {longest:F0} ms");
+            return longest;
+        }
+
+        public void Dispose()
+        {
+            _ended = true;
+            _thread.Join();
+        }
+    }
+
+    /// <summary>Sends links to PDM as the extension's list of a page's links does, and presses "Download" for all of them.</summary>
+    private static async Task DownloadAllAsync(int links, string address)
+    {
+        await OpenPopupAsync(); // the extension may be asleep
+        var answer = await FromExtensionAsync($"{{ type: 'download', interactive: true, source: 'grabber', items: Array.from({{ length: {links} }}, (_, i) => ({{ url: `{_srv.BaseLocalhost}{address}` }})) }}");
+        Assert(answer.Contains("\"ok\":true"), "PDM takes them: " + answer);
+        await PressAsync($"{links} links", "Download");
+    }
+
+    private static async Task TestAppManyLinks()
+    {
+        const int records = 10_000, links = 500, size = 40_000;
+        await StopAppAsync();
+        Store.SaveDownloads(OldRecords(records));
+        var clock = Stopwatch.StartNew();
+        StartApp();
+        IntPtr main = default;
+        Assert(await Until(() => (main = FindWindowW(null, MainTitle)) != default, 60), "main window");
+        await AnswersAsync();
+        Note($"started with {records:N0} records in {clock.Elapsed.TotalSeconds:F1} s");
+        var folder = Path.Combine(_work, "app", "saved by PDM", "Programs");
+        using var watch = new WindowWatch(main);
+        _srv.ResetCounters();
+        clock.Restart();
+        await DownloadAllAsync(links, $"/file/${{{size} + i}}/part${{i}}.bin");
+        Note($"{links} links handed over and \"Download\" pressed after {clock.Elapsed.TotalSeconds:F1} s; the window reacted within {watch.Longest():F0} ms");
+        clock.Restart();
+        string[] Files() => Directory.Exists(folder) ? Directory.GetFiles(folder, "part*.bin") : [];
+        Assert(await Until(() => Files().Length == links, 120), $"all there: {Files().Length}");
+        Note($"the {links} files were there {clock.Elapsed.TotalSeconds:F1} s later, at most {_srv.MaxConcurrent} at the same time; the window reacted within {watch.Longest():F0} ms");
+        // (Three; the server may still be busy with the end of one when PDM begins the next.)
+        Assert(_srv.MaxConcurrent <= 5, $"at the same time on the server: {_srv.MaxConcurrent}");
+        for (var i = 0; i < links; i += 50) Eq(TestServer.ExpectedSha(size + i), Sha(Path.Combine(folder, $"part{i}.bin")), "sha256");
+        List<DownloadItem> list = [];
+        Assert(await Until(() => (list = Store.LoadDownloads()).Count(i => i.Status == DownloadStatus.Completed) == records + links, 30), $"in the list: {list.Count}");
+        Eq(0, Directory.GetFiles(folder, "*.pdmdl").Length, "partial files");
+        await PressAsync(MainTitle, "Clear Completed", stays: true);
+        Assert(await Until(() => Store.LoadDownloads().Count == 0, 30), "the list is empty");
+        Note($"\"Clear Completed\" for {records + links:N0}: the window reacted within {watch.Longest():F0} ms");
+    }
+
+    private static async Task TestAppFullSpeed()
+    {
+        const long size = 1_000_000_000;
+        const int files = 8;
+        if (new DriveInfo(Path.GetPathRoot(_work)!).AvailableFreeSpace < 1.5 * files * size) throw new SkippedException("not enough free space");
+        using var pdm = AppProcesses().Single();
+        var main = FindWindowW(null, MainTitle);
+        Assert(main != default, "main window");
+        var folder = Path.Combine(_work, "app", "saved by PDM", "Programs");
+        await DownloadAllAsync(files, $"/file/{size}/big${{i}}.bin");
+        using var watch = new WindowWatch(main);
+        var clock = Stopwatch.StartNew();
+        var cpu = pdm.TotalProcessorTime;
+        List<(double Memory, int Handles)> seen = [];
+        while (Directory.GetFiles(folder, "big*.bin").Length < files && clock.Elapsed.TotalSeconds < 240)
+        {
+            await Task.Delay(250);
+            pdm.Refresh();
+            seen.Add((pdm.PrivateMemorySize64 / 1048576.0, pdm.HandleCount));
+        }
+        var (seconds, longest) = (clock.Elapsed.TotalSeconds, watch.Longest());
+        pdm.Refresh();
+        cpu = pdm.TotalProcessorTime - cpu;
+        Eq(files, Directory.GetFiles(folder, "big*.bin").Length, "all there");
+        double Most(int third) => seen.Skip(seen.Count / 3 * third).Take(seen.Count / 3).Max(s => s.Memory);
+        Note($"{files} files of 1 GB in {seconds:F0} s ({files * size / 1e6 / seconds:F0} MB/s): {cpu.TotalSeconds / seconds / Environment.ProcessorCount:P0} of the PC's CPU time, " +
+             $"PDM's own memory at most {Most(0):F0} MB in the first third, {Most(1):F0} and {Most(2):F0} MB in the others; {seen[0].Handles} to {seen.Max(s => s.Handles)} handles, " +
+             $"{seen[^1].Handles} at the end; the window reacted within {longest:F0} ms");
+        Assert(Most(2) < Most(0) + 60, "memory grows");
+        foreach (var i in new[] { 0, files - 1 }) Eq(TestServer.ExpectedSha(size), Sha(Path.Combine(folder, $"big{i}.bin")), "sha256");
+        foreach (var file in Directory.GetFiles(folder, "big*.bin")) File.Delete(file);
+        await PressAsync(MainTitle, "Clear Completed", stays: true);
     }
 
     private static async Task TestAppIdle()

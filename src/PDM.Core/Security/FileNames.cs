@@ -81,7 +81,7 @@ public static class FileNames
         bool Taken(string n)
         {
             var p = Path.Combine(folder, n);
-            return File.Exists(p) || File.Exists(p + ".pdmdl") || Directory.Exists(p) || (isTaken?.Invoke(p) ?? false);
+            return File.Exists(p) || Directory.Exists(p) || (isTaken?.Invoke(p) ?? false);
         }
         if (!Taken(fileName)) return fileName;
         var stem = Path.GetFileNameWithoutExtension(fileName);
@@ -93,6 +93,34 @@ public static class FileNames
         }
         return $"{stem} ({Guid.NewGuid():N}){ext}";
     }
+
+    /// <summary>Moves a finished file into its folder: under this name or, when something else has it, the next free one
+    /// ("a (1).zip"). Never over another file, also when two downloads finish at the same moment. Returns the new path.</summary>
+    public static string MoveUnique(string file, string folder, string fileName)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            var target = CombineInside(folder, MakeUnique(folder, fileName));
+            try
+            {
+                File.Move(file, target);
+                return target;
+            }
+            catch (IOException ex) when (attempt < 100 && File.Exists(target) && !DiskSpace.IsDiskFull(ex)) { } // taken just now
+        }
+    }
+
+    /// <summary>A name for a download's unfinished file, next to the final one. A new one for every start from zero: no other
+    /// download writes to it or deletes it, and progress that was saved for an earlier file never fits it by accident.</summary>
+    public static string NewPartFile(string finalPath, Guid download) => $"{finalPath}.{PartFileTag(download)}{Guid.NewGuid().ToString("N")[..4]}{PartFileEnding}";
+
+    /// <summary>The unfinished files of one download, also those the list does not know because PDM was ended right after creating
+    /// them. For <see cref="Directory.EnumerateFiles(string, string)"/>.</summary>
+    public static string PartFilePattern(Guid download) => $"*.{PartFileTag(download)}*{PartFileEnding}";
+
+    public const string PartFileEnding = ".pdmdl";
+
+    private static string PartFileTag(Guid download) => download.ToString("N")[..12] + "-";
 
     /// <summary>File name from a Content-Disposition header value, or null.</summary>
     public static string? FromContentDisposition(string? header)

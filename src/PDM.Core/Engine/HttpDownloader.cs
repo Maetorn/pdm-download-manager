@@ -165,11 +165,12 @@ public sealed class HttpDownloader
     private long _flushedBytes = -1;
     private DownloadOutcome? _fatal;
 
-    /// <summary>Called once for a fresh download with the probe result; returns the temp file path to write.</summary>
+    /// <summary>Called for every start from zero, before the file is created (also when an earlier one could not be continued);
+    /// returns the path to write to. Without it <see cref="DownloadJob.TempPath"/> is written anew.</summary>
     public Func<ProbeInfo, string>? ResolveTempPath { get; set; }
 
-    /// <summary>Called when the probe result is known (fresh or resumed).</summary>
-    public Action<ProbeInfo>? Probed { get; set; }
+    /// <summary>Called when the server's answer is known; true: the download starts from zero, earlier progress is void.</summary>
+    public Action<ProbeInfo, bool>? Probed { get; set; }
 
     /// <summary>One-time notices ("changed": the server's file is another one now). Raised from worker threads.</summary>
     public Action<string>? Status { get; set; }
@@ -546,7 +547,7 @@ public sealed class HttpDownloader
                 }
                 _requestUrl = info.FinalUrl;
                 _job.FinalUrl = info.FinalUrl;
-                Probed?.Invoke(info);
+                Probed?.Invoke(info, false);
             }
         }
 
@@ -677,16 +678,10 @@ public sealed class HttpDownloader
             _expectsFile |= !info.IsPage;
             _requestUrl = info.FinalUrl;
             _job.FinalUrl = info.FinalUrl;
-            Probed?.Invoke(info);
+            Probed?.Invoke(info, true);
+            _job.TempPath = ResolveTempPath?.Invoke(info) ?? _job.TempPath ?? throw new InvalidOperationException("No target path.");
 
-            var path = _job.TempPath;
-            if (string.IsNullOrEmpty(path))
-            {
-                path = ResolveTempPath?.Invoke(info) ?? throw new InvalidOperationException("No target path.");
-                _job.TempPath = path;
-            }
-
-            _file = File.OpenHandle(path, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, FileOptions.Asynchronous);
+            _file = File.OpenHandle(_job.TempPath, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, FileOptions.Asynchronous);
             Seg first;
             lock (_lock)
             {

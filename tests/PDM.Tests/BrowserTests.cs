@@ -39,12 +39,7 @@ internal static partial class Program
         public string? Client => Heard.Select(m => m is PingMessage p ? p.Client : m is RelayMessage r ? r.Client : m is DownloadMessage d ? d.Items[0].BrowserId : null).LastOrDefault(c => c != null);
         public RelaySession? Browser => Client is { } c ? Manager.Browsers.Find(c) : null;
 
-        public T Ui<T>(Func<T> act)
-        {
-            var done = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _context.Post(_ => { try { done.SetResult(act()); } catch (Exception ex) { done.SetException(ex); } }, null);
-            return done.Task.WaitAsync(Soon).GetAwaiter().GetResult();
-        }
+        public T Ui<T>(Func<T> act) => _context.Do(act);
 
         public async Task<byte[]?> HandleAsync(byte[] request, Stream connection, CancellationToken ct)
         {
@@ -110,12 +105,15 @@ internal static partial class Program
     }
 
     /// <summary>What comes back when the extension talks to the helper, for a message.</summary>
-    private static async Task<string> AskHelperAsync()
+    private static Task<string> AskHelperAsync() => FromExtensionAsync("{ type: 'ping' }");
+
+    /// <summary>The extension says something to PDM; PDM's answer.</summary>
+    private static async Task<string> FromExtensionAsync(string message)
     {
         string? background;
         for (var end = DateTime.UtcNow.AddSeconds(10); (background = await _browser.BackgroundAsync()) == null; await Task.Delay(100))
             if (DateTime.UtcNow > end) return "(the extension does not run)";
-        try { return (await _browser.RunAsync(background, $"chrome.runtime.sendNativeMessage('{AppPaths.NativeHostName}', {{ type: 'ping' }}).then(JSON.stringify, String)")).ToString(); }
+        try { return (await _browser.RunAsync(background, $"chrome.runtime.sendNativeMessage('{AppPaths.NativeHostName}', {message}).then(JSON.stringify, String)")).ToString(); }
         finally { await _browser.DetachAsync(background); }
     }
 

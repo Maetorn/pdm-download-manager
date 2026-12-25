@@ -120,6 +120,10 @@ public sealed class DownloadItem : INotifyPropertyChanged
 
     public List<SegmentState> Segments { get; set; } = new();
 
+    /// <summary>The unfinished file, which belongs to this download alone; <see cref="Segments"/> say what is in it. Null = none.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PartFile { get; set; }
+
     public DateTime CreatedAt { get; set; } = DateTime.Now;
 
     public DateTime? CompletedAt { get => _completedAt; set => Set(ref _completedAt, value); }
@@ -178,10 +182,17 @@ public sealed class DownloadItem : INotifyPropertyChanged
     [JsonIgnore] public bool ByBrowser { get => _byBrowser; set => Set(ref _byBrowser, value); }
 
     [JsonIgnore] public string FullPath => string.IsNullOrEmpty(Folder) || string.IsNullOrEmpty(FileName) ? "" : Path.Combine(Folder, FileName);
-    [JsonIgnore] public string TempPath => FullPath + ".pdmdl";
     [JsonIgnore] public double Progress => TotalBytes > 0 ? Math.Min(100.0, DownloadedBytes * 100.0 / TotalBytes) : (Status == DownloadStatus.Completed ? 100 : 0);
     [JsonIgnore] public FileCategory Category => FileCategories.Of(FileName);
     [JsonIgnore] public bool IsActive => Status is DownloadStatus.Connecting or DownloadStatus.Downloading or DownloadStatus.Processing;
+
+    /// <summary>What it is at this moment, for another thread to write down. (Lists in it are only ever replaced, not changed.)</summary>
+    public DownloadItem Copy()
+    {
+        var copy = (DownloadItem)MemberwiseClone();
+        copy.PropertyChanged = null;
+        return copy;
+    }
 
     public event PropertyChangedEventHandler? PropertyChanged;
 

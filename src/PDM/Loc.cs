@@ -470,6 +470,7 @@ public static partial class Loc
         ["TrayExit"] = ("Çıkış", "Exit"),
         ["NotifyDone"] = ("İndirme tamamlandı", "Download complete"),
         ["NotifyFailed"] = ("İndirme başarısız", "Download failed"),
+        ["ListNotSaved"] = ("PDM indirme listesini diske kaydedemiyor (disk dolu olabilir). Bu düzelene kadar indirmeler tarayıcıda kalır.", "PDM cannot save its download list (is the disk full?). Until that works again, downloads stay in the browser."),
         ["StillRunning"] = ("PDM tepside çalışmaya devam ediyor.", "PDM keeps running in the tray."),
         ["ClipboardFound"] = ("Panoda indirme bağlantısı bulundu — eklemek için tıklayın", "Download link found on the clipboard — click to add"),
         ["ExitWhileActive"] = ("{0} indirme sürüyor. Çıkılsın mı? (Kaldıkları yerden devam edecekler.)", "{0} downloads are running. Exit? (They will resume later.)"),

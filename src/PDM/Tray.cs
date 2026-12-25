@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Windows;
+using System.Windows.Threading;
 using WF = System.Windows.Forms;
 
 namespace PDM;
@@ -12,6 +15,8 @@ internal sealed class Tray : IDisposable
     private readonly System.Drawing.Icon _idle;
     private readonly System.Drawing.Icon _active;
     private Action? _balloonAction;
+    private readonly List<(string Title, string Text, WF.ToolTipIcon Kind, Action? OnClick)> _news = [];
+    private readonly DispatcherTimer _newsTimer = new() { Interval = TimeSpan.FromSeconds(10) };
     private bool _isActive;
     private string _text = "PDM";
     private DateTime _changed;
@@ -54,6 +59,7 @@ internal sealed class Tray : IDisposable
             a?.Invoke();
         };
         _icon.BalloonTipClosed += (_, _) => _balloonAction = null;
+        _newsTimer.Tick += (_, _) => TellNews();
     }
 
     private static System.Drawing.Icon LoadIcon(string name)
@@ -67,6 +73,31 @@ internal sealed class Tray : IDisposable
     {
         _balloonAction = onClick;
         _icon.ShowBalloonTip(5000, title, text.Length > 250 ? text[..250] : text, kind);
+    }
+
+    /// <summary>
+    /// A balloon for something that has ended, in its first line which one: at once, or together with all that ends within the next
+    /// seconds. Each balloon is a call into the taskbar; hundreds of them, for a page full of small files, would keep the PC
+    /// and the user busy.
+    /// </summary>
+    public void News(string title, string text, WF.ToolTipIcon kind, Action? onClick = null)
+    {
+        _news.Add((title, text, kind, onClick));
+        if (!_newsTimer.IsEnabled) TellNews();
+    }
+
+    private void TellNews()
+    {
+        _newsTimer.Stop();
+        if (_news.Count == 0) return;
+        foreach (var same in _news.GroupBy(n => (n.Title, n.Kind)))
+        {
+            var count = same.Count();
+            if (count == 1) Balloon(same.Key.Title, same.First().Text, same.Key.Kind, same.First().OnClick);
+            else Balloon($"{same.Key.Title} ({count})", string.Join("\n", same.Take(4).Select(n => n.Text.Split('\n')[0])), same.Key.Kind, _app.ShowMain);
+        }
+        _news.Clear();
+        _newsTimer.Start();
     }
 
     /// <summary>Called by the main window's timer.</summary>
@@ -91,6 +122,7 @@ internal sealed class Tray : IDisposable
 
     public void Dispose()
     {
+        _newsTimer.Stop();
         _icon.Visible = false;
         _icon.Dispose();
         _idle.Dispose();
