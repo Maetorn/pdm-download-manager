@@ -81,16 +81,19 @@ internal static partial class Program
     private static async Task TestConnectLocalhost()
     {
         // "localhost" also has an IPv6 address, at which nobody answers here. Windows says so only after two seconds.
-        List<double> times = [];
-        for (var i = 0; i < 5; i++)
+        async Task<double> AskAsync(HttpClient own)
         {
-            using var client = HttpDownloader.CreateClient(null); // like every download: one of its own
+            using var client = own; // like every download: one of its own
             var clock = Stopwatch.StartNew();
             using var answer = await client.GetAsync($"{_srv.BaseLocalhost}/file/1000");
             Eq(1000, (await answer.Content.ReadAsByteArrayAsync()).Length, "bytes");
-            times.Add(clock.Elapsed.TotalMilliseconds);
+            return clock.Elapsed.TotalMilliseconds;
         }
-        Note($"first answer after {times[0]:F0} ms, the next ones after {string.Join(", ", times.Skip(1).Select(t => t.ToString("F0")))} ms");
+        var usual = await AskAsync(new HttpClient(new SocketsHttpHandler { UseProxy = false }));
+        Connector.Forget(); // an earlier test may have asked
+        List<double> times = [];
+        for (var i = 0; i < 5; i++) times.Add(await AskAsync(HttpDownloader.CreateClient(null)));
+        Note($"first answer after {times[0]:F0} ms, the next ones after {string.Join(", ", times.Skip(1).Select(t => t.ToString("F0")))} ms; .NET's own way: {usual:F0} ms");
         Assert(times[0] < 1500, "the first");
         Assert(times.Skip(1).Min() < 200, "the next ones know which address answers");
     }

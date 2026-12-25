@@ -448,7 +448,9 @@ public sealed class HttpDownloader
         }
         finally
         {
-            try { if (_file != null) NativeFile.Flush(_file); } catch { }
+            // What a stopped download has must be on the disk before the list says so. (A finished one has been written already;
+            // forcing it out a second time only keeps the disk busy.)
+            try { if (_file != null && !_finished) NativeFile.Flush(_file); } catch { }
             _file?.Dispose();
             _file = null;
             _client?.Dispose();
@@ -478,6 +480,8 @@ public sealed class HttpDownloader
         try { await Task.WhenAll(tasks).ConfigureAwait(false); } catch { }
     }
 
+    private bool _finished;
+
     private DownloadOutcome Finish()
     {
         if (_file == null) return DownloadOutcome.Fail(DownloadErrorKind.Unknown, 0, "no file");
@@ -500,6 +504,7 @@ public sealed class HttpDownloader
         // The file has no gaps left: make it an ordinary file again. Windows refuses to mount an .iso or .vhd that is
         // still marked "sparse".
         NativeFile.TrySetSparse(_file, false);
+        _finished = true;
         return DownloadOutcome.Done;
     }
 

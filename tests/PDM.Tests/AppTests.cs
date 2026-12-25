@@ -134,6 +134,7 @@ internal static partial class Program
         StartApp();
         IntPtr main = default;
         Assert(await Until(() => (main = FindWindowW(null, MainTitle)) != default, 60), "main window");
+        Assert(await Until(() => AppProcesses().Length == 1, 20), "PDM runs once"); // the second one only passes on the wish
         return main;
     }
 

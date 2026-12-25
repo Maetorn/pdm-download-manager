@@ -42,6 +42,9 @@ public static class Connector
         return new NetworkStream(socket, ownsSocket: true);
     }
 
+    /// <summary>In another network other addresses may answer.</summary>
+    public static void Forget() => Others.Clear();
+
     private static async Task<Socket> OpenAsync(IPAddress address, int port, CancellationToken ct)
     {
         var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };

@@ -496,6 +496,7 @@ public sealed class DownloadManager : IDisposable
     private void OnNetworkChanged(object? sender, System.Net.NetworkInformation.NetworkAvailabilityEventArgs e)
     {
         if (!e.IsAvailable) return;
+        Connector.Forget();
         Post(() =>
         {
             foreach (var item in Items.Where(i => i.Status == DownloadStatus.Error && i.RetryAt != null)) item.RetryAt = DateTime.Now;
