@@ -224,14 +224,15 @@ public sealed class HttpDownloader
     /// Forces what was written to the disk and returns how far each segment is. The snapshot is taken before flushing, so
     /// saved progress never claims more than is on disk. Slow on a busy disk: never call it on the UI thread.
     /// </summary>
-    public List<SegmentState> Checkpoint()
+    /// <param name="gently">False: somebody waits for it.</param>
+    public List<SegmentState> Checkpoint(bool gently = true)
     {
         var snap = SnapshotSegments();
         var bytes = snap.Sum(s => s.Position - s.Start);
         lock (_flushing)
         {
             if (_file is not { } file || bytes == _flushedBytes) return snap; // nothing new since the last time
-            GentleMode.RunInBackground(() =>
+            void Write()
             {
                 try
                 {
@@ -239,7 +240,9 @@ public sealed class HttpDownloader
                     NativeFile.Flush(file);
                 }
                 catch { }
-            });
+            }
+            if (gently) GentleMode.RunInBackground(Write);
+            else Write();
             _flushedBytes = bytes;
         }
         return snap;

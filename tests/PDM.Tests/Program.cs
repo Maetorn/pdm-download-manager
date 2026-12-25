@@ -123,6 +123,8 @@ internal static partial class Program
         await RunAsync("Queue: a download waits for the browser → not finished, the after-queue action does not come yet", Relayed(TestQueueWaitsForBrowser));
         await RunAsync("List: from before 1.2.41 → a half-finished download goes on, another of the same name does not take its file", TestOldList);
         await RunAsync("List: Windows shuts down while a half-finished download is connecting → its progress is saved", TestSaveWhileConnecting);
+        await RunAsync("List: Windows shuts down while the disk is busy → PDM is not in its way, the saved progress is what is on the disk", TestSaveOnBusyDisk);
+        await RunAsync("List: a big file is called finished on the disk at once, also after a slow save", TestBigFileSavedAtOnce);
         await RunAsync("Queues: a queue with 1-at-a-time runs its downloads one after another, then reports finished", TestQueueOneAtATime);
         await RunAsync("Queues: stopping a queue is not \"finished\" (no sleep/shutdown), and no auto retry restarts it", TestQueueStopIsNotFinished);
         await RunAsync("Site grabber: a page whose body stops is given up after the stall limit, not held for the whole timeout", TestGrabberBodyStall);
@@ -1121,7 +1123,7 @@ internal static partial class Program
         var dl = new HttpDownloader(new DownloadJob { Url = new Uri($"{_srv.Base}/file/{size}?mode=slow") }, options) { ResolveTempPath = _ => path };
         var run = dl.RunAsync(CancellationToken.None);
         Assert(await Until(() => dl.Downloaded > size / 4, 20), "it runs");
-        var checkpoint = Task.Run(dl.Checkpoint);
+        var checkpoint = Task.Run(() => dl.Checkpoint());
         Assert(writing.Wait(10_000), "a checkpoint");
         Assert(await Until(() => dl.Downloaded == size, 20), "all there");
         await Task.Delay(500);

@@ -839,11 +839,15 @@ internal sealed class PdmApp : Application
         EndForSure(TimeSpan.FromSeconds(ask ? 60 : 12)); // setup waits 15 seconds, the updater 30
         _scheduleTimer?.Stop();
         SetClipboardMonitor(false);
+        var clock = Stopwatch.StartNew();
         try { await Manager.ShutdownAsync(); } catch (Exception ex) { Log.Error("Shutdown", ex); }
         await _settingsSaved;
         Manager.Dispose();
         _pipe?.Dispose();
+        var saved = clock.Elapsed.TotalSeconds;
         Tray.Dispose();
+        if (clock.Elapsed.TotalSeconds > 1)
+            Log.Info($"Ending took {clock.Elapsed.TotalSeconds:0.0} s: saving everything {saved:0.0} s, taking the icon from the taskbar {clock.Elapsed.TotalSeconds - saved:0.0} s");
         Main.AllowClose = true;
         Shutdown();
     }

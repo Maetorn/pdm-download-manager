@@ -82,15 +82,6 @@ internal static partial class Program
             Store.SaveSettings(settings);
             await RunAsync(from, () => TestAppTakesOver(Path.GetFullPath(published), () => StartBrowserAsync("second")));
             await RunAsync(to, () => TestAppUpdate(Path.GetFullPath(published), () => StartBrowserAsync("third")));
-            // Only for this one run, to compare: the release (that is what has just been installed) where this version has been improved.
-            foreach (var (what, measure) in new (string, Func<Task>)[] { ("the taskbar does not answer", FrozenTaskbarAsync), ("full speed", FullSpeedAsync) })
-                try
-                {
-                    await StopAppAsync();
-                    Note($"{VersionOf(InstalledExe)}, {what}:");
-                    await measure();
-                }
-                catch (Exception ex) { Note($"{ex.GetType().Name} {ex.Message}; log: {string.Join(" / ", LogText().Split('\n').TakeLast(25))}"); }
             try
             {
                 StartApp("--uninstall");
@@ -664,7 +655,7 @@ internal static partial class Program
     /// <summary>What PDM has noted since then about its load and about what kept it waiting.</summary>
     private static void NoteLoad(int since)
     {
-        foreach (var line in LogText()[since..].Split('\n').Where(l => Regex.IsMatch(l, "Load:|stood still|taskbar took|Busy disk"))) Note("log:" + line.TrimEnd()[23..]);
+        foreach (var line in LogText()[since..].Split('\n').Where(l => Regex.IsMatch(l, "Load:|stood still|taskbar took|Busy disk|Ending took"))) Note("log:" + line.TrimEnd()[23..]);
     }
 
     /// <summary>How long the window needed to react at most (ms), and the most memory in the first, second and last third (MB).</summary>
@@ -684,18 +675,20 @@ internal static partial class Program
         var cpu = pdm.TotalProcessorTime;
         List<(double Memory, int Handles)> seen = [];
         List<DownloadItem> done = [];
+        double seconds = 0;
         while (done.Count < files && clock.Elapsed.TotalSeconds < 200)
         {
             await Task.Delay(250);
+            if (Directory.GetFiles(folder, "big*.bin").Length < files) seconds = clock.Elapsed.TotalSeconds;
             pdm.Refresh();
             seen.Add((pdm.PrivateMemorySize64 / 1048576.0, pdm.HandleCount));
             done = SavedList().Where(i => i.Url.Contains("/big") && i.Status is DownloadStatus.Completed or DownloadStatus.Error).ToList();
         }
-        var (seconds, longest) = (clock.Elapsed.TotalSeconds, watch.Longest(double.PositiveInfinity));
+        var (saved, longest) = (clock.Elapsed.TotalSeconds - seconds, watch.Longest(double.PositiveInfinity));
         pdm.Refresh();
         cpu = pdm.TotalProcessorTime - cpu;
         double Most(int third) => seen.Skip(seen.Count / 3 * third).Take(seen.Count / 3).Max(s => s.Memory);
-        Note($"{files} files of 1 GB in {seconds:F0} s ({files * size / 1e6 / seconds:F0} MB/s): {cpu.TotalSeconds / seconds / Environment.ProcessorCount:P0} of the PC's CPU time, " +
+        Note($"{files} files of 1 GB in {seconds:F0} s ({files * size / 1e6 / seconds:F0} MB/s), in the list on the disk {saved:F1} s later: {cpu.TotalSeconds / seconds / Environment.ProcessorCount:P0} of the PC's CPU time, " +
              $"PDM's own memory at most {Most(0):F0} MB in the first third, {Most(1):F0} and {Most(2):F0} MB in the others; {seen[0].Handles} to {seen.Max(s => s.Handles)} handles, " +
              $"{seen[^1].Handles} at the end; the window reacted within {longest:F0} ms");
         Note(Steps("big"));
@@ -846,6 +839,7 @@ internal static partial class Program
         {
             Assert(await Until(() => AppProcesses().Length == 0, 20), $"ended by {by}");
             Note($"ended by {by} after {since.Elapsed.TotalSeconds:F1} s");
+            NoteLoad(logged);
             var log = LogText()[logged..];
             Assert(!log.Contains("[ERROR]") && !log.Contains("Still running"), "problems at the end: " + log);
         }

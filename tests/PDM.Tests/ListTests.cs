@@ -16,12 +16,12 @@ internal static partial class Program
         public DownloadManager Manager { get; }
         public string Folder => Manager.Settings.DownloadFolder;
 
-        public TestList(string folder, int atOnce = 3, int connections = 4)
+        public TestList(string folder, int atOnce = 3, int connections = 4, Action? whileFlushing = null)
         {
             var settings = new AppSettings { DownloadFolder = Path.Combine(_work, folder), MaxConcurrentDownloads = atOnce, ProxyMode = ProxyMode.None, AutoRetry = false };
             settings.Normalize();
             settings.UseCategoryFolders = false; // everything in one folder
-            Manager = new DownloadManager(settings, _context) { EngineOptionsOverride = () => new EngineOptions { Connections = connections, RetryDelayScale = 0.05 } };
+            Manager = new DownloadManager(settings, _context) { EngineOptionsOverride = () => new EngineOptions { Connections = connections, RetryDelayScale = 0.05, WhileFlushing = whileFlushing } };
         }
 
         public T Do<T>(Func<DownloadManager, T> act) => _context.Do(() => act(Manager));
@@ -241,6 +241,48 @@ internal static partial class Program
         var saved = Store.LoadDownloads().Single(i => i.Id == item.Id);
         Eq(kept, saved.Segments.Sum(s => s.Position - s.Start), "saved progress");
         Assert(File.Exists(saved.PartFile), "and its file");
+    }
+
+    /// <summary>Windows shuts down while the disk has so much to write that a partial file would take many seconds.</summary>
+    private static async Task TestSaveOnBusyDisk()
+    {
+        const long size = 24L * 1024 * 1024;
+        using var written = new ManualResetEventSlim(true);
+        using var list = new TestList("save-busy", whileFlushing: () => written.Wait(20_000));
+        static long Progress(DownloadItem item) => item.Segments.Sum(s => s.Position - s.Start);
+        var item = list.Add($"{_srv.Base}/file/{size}?mode=slow");
+        Assert(await Until(() => item.DownloadedBytes > size / 8, 20), "it runs");
+        list.Do(m => m.SaveNow());
+        var before = Progress(Store.LoadDownloads().Single(i => i.Id == item.Id));
+        Assert(before > size / 16, $"progress saved: {before}");
+
+        written.Reset();
+        Assert(await Until(() => item.DownloadedBytes > before + size / 8, 20), "goes on");
+        var clock = Stopwatch.StartNew();
+        list.Do(m => m.SaveNow());
+        Assert(clock.Elapsed.TotalSeconds < 5, $"Windows waited {clock.Elapsed.TotalSeconds:F1} s");
+        Eq(before, Progress(Store.LoadDownloads().Single(i => i.Id == item.Id)), "the progress that is surely on the disk");
+        written.Set();
+        await list.Reaches(item, DownloadStatus.Completed);
+        Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256");
+    }
+
+    /// <summary>After a slow save PDM waits before the next one. A crash in that time must not cost a big file that is finished.</summary>
+    private static async Task TestBigFileSavedAtOnce()
+    {
+        const long size = 100_000_000;
+        using var list = new TestList("big-file");
+        var inTheWay = Directory.CreateDirectory(Store.DownloadsPath + ".tmp");
+        var clock = Stopwatch.StartNew();
+        var save = list.Do(m => m.Save());
+        await Task.Delay(1000);
+        inTheWay.Delete();
+        Assert(await save && clock.Elapsed.TotalSeconds > 1.5, $"a slow save: {clock.Elapsed.TotalSeconds:F1} s");
+
+        var item = list.Add($"{_srv.Base}/file/{size}/big.iso");
+        await list.Reaches(item, DownloadStatus.Completed, 15);
+        Assert(await Until(() => Store.LoadDownloads().SingleOrDefault(i => i.Id == item.Id)?.Status == DownloadStatus.Completed, 3), "finished in the list on the disk");
+        Assert(clock.Elapsed.TotalSeconds < 15, $"too late to tell: {clock.Elapsed.TotalSeconds:F1} s");
     }
 
     /// <summary>Also while something else writes to it.</summary>

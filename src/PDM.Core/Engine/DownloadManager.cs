@@ -221,6 +221,7 @@ public sealed class DownloadManager : IDisposable
     /// another, one save for all of them does.
     /// </summary>
     private const int SaveIntervalMs = 1000, LongestSaveIntervalMs = 30_000;
+    private const long BigFile = 100_000_000;
 
     private TaskCompletionSource<bool>? _saveAsked; // asked for, not begun yet; owner thread
     private long _nextSave; // Environment.TickCount64
@@ -262,11 +263,16 @@ public sealed class DownloadManager : IDisposable
         }, TaskScheduler.Default);
     }
 
-    /// <summary>Everything to the disk now, partial files included, and waits for it (Windows is shutting down; tests).</summary>
+    /// <summary>
+    /// Everything to the disk now, partial files included, and waits for it (Windows is shutting down). When the disk is too busy for
+    /// the partial files, what was saved last counts (<see cref="CheckpointInterval"/>): nobody wants to wait for a download then.
+    /// </summary>
     public void SaveNow()
     {
-        foreach (var r in _running.Values)
-            if (r.Http != null) NoteProgress(r, r.Http.Checkpoint());
+        var runs = _running.Values.Where(r => r.Http != null).Select(r => (Run: r, Written: Task.Run(() => r.Http!.Checkpoint(gently: false)))).ToList();
+        Task.WaitAll([.. runs.Select(r => r.Written)], TimeSpan.FromSeconds(3));
+        foreach (var (run, written) in runs)
+            if (written.IsCompletedSuccessfully) NoteProgress(run, written.Result);
         SaveAtOnce().GetAwaiter().GetResult(); // the writer never needs this thread
     }
 
@@ -1139,7 +1145,9 @@ public sealed class DownloadManager : IDisposable
         }
 
         MarkDirty();
-        Save();
+        // After a crash PDM loads again what the list on the disk does not call finished: for a big file that is not put off.
+        if (item.Status == DownloadStatus.Completed && item.TotalBytes >= BigFile) SaveAtOnce();
+        else Save();
         Pump();
         UpdateGentleMode();
 

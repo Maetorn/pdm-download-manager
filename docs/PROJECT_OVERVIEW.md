@@ -152,7 +152,7 @@ extension/firefox/manifest.json Firefox manifest (event page, add-on ID); other 
 tests/PDM.Tests/                Console test runner
   Program.cs                    The tests of engine, manager, video, bridge, security; RelayTests.cs: browser route
   BrowserTests.cs               13 tests of the extension in a real browser (RealBrowser.cs starts and controls it)
-  AppTests.cs                   20 tests of the finished PDM.exe with a real browser (build servers only)
+  AppTests.cs                   21 tests of the finished PDM.exe with a real browser (build servers only)
   ListTests.cs                  What the list must never do: lose progress, mix up files, start too much, report too early
   TestServer.cs                 Local HTTP server that plays the internet
   FakeBrowser.cs, FakeYtDlp.cs  Stand-ins for the extension and for yt-dlp
@@ -190,14 +190,18 @@ docs/PROJECT_OVERVIEW.md        This file
 - The engine (`HttpDownloader`, tool runners) works on its own copies and posts results back through the
   `SynchronizationContext`.
 - The manager's 1-second tick is skipped when nothing is active. The main window does no list work while hidden.
-- The window's thread never waits for the disk: it only copies the list or the settings, `BackgroundSaver` turns the copy into
-  JSON and writes it in the background (each file has its own lock), the history is read and written there, too, and files are
-  prepared and flushed by the engine's own threads. Only the shutdown waits for the saving.
+- The window's thread does not wait for the disk while PDM works: it only copies the list or the settings, `BackgroundSaver`
+  turns the copy into JSON and writes it in the background (each file has its own lock), the history is read and written there,
+  too, and files are prepared and flushed by the engine's own threads. Only what the user asks for at that moment (deleting a
+  file, opening its folder) and the shutdown wait.
 - Nor does it wait for another program: the icon near the clock lives on a thread of its own (`Tray`), because every change of
   it is a call into the taskbar, for which Windows waits some seconds when that is busy.
 - While PDM works at low priority (§8) the window's thread keeps the priority that threads of ordinary programs have.
 - Saves nobody waits for are merged: at most one a second, less often when the disk is slow. Hundreds of links that are
-  added, finished or removed together cost a few saves, not hundreds.
+  added, finished or removed together cost a few saves, not hundreds. A finished file of 100 MB or more is saved at once: after a
+  crash PDM would load it again.
+- When Windows ends the session, PDM writes the running downloads and the list to the disk first. If the disk is too busy to take
+  the partial files within 3 seconds, the last saved progress (at most 30 s old) counts, so PDM does not hold Windows up.
 - How PDM ends (`App.ExitAsync`): running downloads are stopped and saved, then the window closes. PDM asks first only when the
   user ends it; while that question is open, setup, an update (`PDM.exe --exit`) or signing out of Windows end it all the same. A
   process without its window could neither be started again nor updated, so whatever hangs, it is over after 12 seconds (setup
@@ -492,7 +496,7 @@ PDM can only ask over a connection the extension opened itself, to the host it i
 
 - **Local build:** `powershell -ExecutionPolicy Bypass -File build.ps1`. The output goes to `dist\` (see
   BUILD.md).
-- **Tests:** `tests/PDM.Tests`, a console runner, 109 tests (`--part=1/4` runs every fourth one, `--only=text`
+- **Tests:** `tests/PDM.Tests`, a console runner, 111 tests (`--part=1/4` runs every fourth one, `--only=text`
   those with the text in their name). They cover:
   - file names, bridge validation, Firefox manifests, languages;
   - yt-dlp arguments and format choice, cookies, updater parsing;
@@ -502,16 +506,16 @@ PDM can only ask over a connection the extension opened itself, to the host it i
     changed file, 429, 404/403, chunked, redirects, cookies, speed limit, a busy disk and a file in use at the end);
   - the manager end to end, job objects, IPC, and the native host exe;
   - the list: downloads of the same name, a crash at a bad moment, 500 links with 10,000 entries, saving when the file is in use,
-    the window's thread and a busy disk;
+    the window's thread and a busy disk, Windows shutting down;
   - downloads through the browser with a stand-in for the extension: when it takes over, waiting, coming back, flow control,
     cookies and redirects, yt-dlp's proxy.
   - On Linux 3 Windows-only tests fail and 9 are skipped; everything else runs.
 - **Tests with a real browser** (`--browser=<path of the browser>`): 13 tests of the extension in it, with PDM's engine at the
   other end. They run with Edge on every change of a work branch (`browser.yml`) and on Linux with any Chromium. With `--app=<PDM-Setup.exe>`
-  18 more operate the finished program from outside, through Windows' interface for screen readers: setup, hand-over, window,
+  19 more operate the finished program from outside, through Windows' interface for screen readers: setup, hand-over, window,
   download through the browser, cancelling twice, a list that cannot be written, 500 links at once, 8 GB at full speed, a
-  taskbar that does not answer, starting and closing PDM, setup or Windows ending it while it asks a question, setup again,
-  uninstall with and without the settings. With `--published=<PDM-Setup.exe>` 2 more take the newest release to this version,
+  taskbar that does not answer, the icon near the clock with its menu, starting and closing PDM, setup or Windows ending it while
+  it asks a question, setup again, uninstall with and without the settings. With `--published=<PDM-Setup.exe>` 2 more take the newest release to this version,
   during a download, and this version to that release. These only start where PDM has never been used.
 - **UI tour:** `ui-tour.yml` builds with `-p:UiTour=true` and runs `PDM.exe --ui-tour <dir> <lang> <theme>` for
   5 languages × light/dark. It produces 330 screenshots and a report of text that is cut, clipped by a parent or
