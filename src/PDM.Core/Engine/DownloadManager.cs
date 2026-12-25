@@ -77,6 +77,10 @@ public sealed class DownloadManager : IDisposable
     public double TotalSpeed { get; private set; }
     public int ActiveCount => _running.Count;
 
+    /// <summary>How long the owner thread, the window's, let something wait at most while downloads run; the reader sets it back.</summary>
+    public TimeSpan LongestWait { get; set; }
+    private int _tickWaits;
+
     /// <summary>Test hook: engine options factory.</summary>
     public Func<EngineOptions>? EngineOptionsOverride { get; set; }
 
@@ -87,7 +91,19 @@ public sealed class DownloadManager : IDisposable
         Tools = tools ?? new ToolManager(AppPaths.ToolsDir);
         ApplySettings(settings);
         // Idle (nothing running, no retry waiting) the timer does not wake the UI thread at all.
-        _tickTimer = new Timer(_ => { if (_running.Count > 0 || _retriesPending || TotalSpeed > 0) Post(Tick); }, null, 500, 500);
+        _tickTimer = new Timer(_ =>
+        {
+            if (_running.Count == 0 && !_retriesPending && TotalSpeed <= 0) return;
+            if (Interlocked.Exchange(ref _tickWaits, 1) == 1) return; // the UI thread has not come to the last one yet
+            var asked = Stopwatch.GetTimestamp();
+            Post(() =>
+            {
+                Volatile.Write(ref _tickWaits, 0);
+                var waited = Stopwatch.GetElapsedTime(asked);
+                if (waited > LongestWait) LongestWait = waited;
+                Tick();
+            });
+        }, null, 500, 500);
         System.Net.NetworkInformation.NetworkChange.NetworkAvailabilityChanged += OnNetworkChanged;
         Browsers.Connected += client => Post(() => ContinueWithBrowser(client));
         _saveTimer = new Timer(_ =>
@@ -119,7 +135,11 @@ public sealed class DownloadManager : IDisposable
     private void UpdateGentleMode()
     {
         var want = Settings.GentleOnPc && IsBusy;
-        if (want != GentleMode.IsOn && !GentleMode.Set(want)) Log.Warn("Priority not changed");
+        if (want == GentleMode.IsOn) return;
+        if (!GentleMode.Set(want)) Log.Warn("Priority not changed");
+        // Not for this thread, the window's: it has little to do, but is to react like that of any other program (Highest in a
+        // process of low priority is what Normal is in others).
+        else if (_ctx != null) Thread.CurrentThread.Priority = want ? ThreadPriority.Highest : ThreadPriority.Normal;
     }
 
     private int _fileWork;
@@ -184,7 +204,7 @@ public sealed class DownloadManager : IDisposable
         }
     }
 
-    private readonly ListSaver _saver = new();
+    private readonly BackgroundSaver<List<DownloadItem>> _saver = new("list", Store.SaveDownloads);
     private int _saveTick;
     private int _checkpointing;
 
@@ -866,7 +886,7 @@ public sealed class DownloadManager : IDisposable
         var cookies = Cookies.Build(Cookies.Deserialize(Dpapi.Unprotect(item.ProtectedCookies)));
         Uri.TryCreate(item.Url, UriKind.Absolute, out var url);
         Uri.TryCreate(item.FinalUrl, UriKind.Absolute, out var finalUrl);
-        var hasProgress = item.Segments.Count > 0 && File.Exists(item.PartFile);
+        var hasProgress = item.Segments.Count > 0 && item.PartFile != null; // the engine looks whether it is there: a drive may have to wake up
         var job = new DownloadJob
         {
             Url = url!,
@@ -1207,7 +1227,7 @@ public sealed class DownloadManager : IDisposable
 
     private void Post(Action a)
     {
-        if (_ctx != null) _ctx.Post(_ => { try { a(); } catch (Exception ex) { Log.Error("UI callback failed", ex); } }, null);
+        if (_ctx != null) _ctx.Post(static work => { try { ((Action)work!)(); } catch (Exception ex) { Log.Error("UI callback failed", ex); } }, a);
         else lock (_inlineGate) a();
     }
 

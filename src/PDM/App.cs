@@ -69,6 +69,7 @@ internal sealed class PdmApp : Application
             Log.Error("Fatal", ex.ExceptionObject as Exception);
             Log.Flush(); // this is the end
         };
+        Standstills.Note(Dispatcher);
         TaskScheduler.UnobservedTaskException += (_, ex) => { Log.Error("Unobserved task", ex.Exception); ex.SetObserved(); };
 
         try { File.Delete(ClosedByUserFlag); } catch { } // started: the bridge may reach PDM again
@@ -528,11 +529,14 @@ internal sealed class PdmApp : Application
 
     // ---------------- settings ----------------
 
+    private readonly BackgroundSaver<AppSettings> _settingsSaver = new("settings", Store.SaveSettings);
+    private Task _settingsSaved = Task.CompletedTask;
+
     public void SaveSettings()
     {
         Settings.Normalize();
         NetConfig.Configure(Settings);
-        try { Store.SaveSettings(Settings); } catch (Exception ex) { Log.Error("Saving settings failed", ex); }
+        _settingsSaved = _settingsSaver.Save(Settings.Copy());
         Manager.ApplySettings(Settings);
         UpdateAllowedOrigins();
         SetClipboardMonitor(Settings.ClipboardMonitor);
@@ -589,9 +593,9 @@ internal sealed class PdmApp : Application
     private TimeSpan _loadCpu;
 
     /// <summary>
-    /// While something downloads, one line every 30 s in the log: how much CPU PDM itself used, its memory and its speed.
-    /// If the PC feels slow during downloads, the log shows whether PDM is the one using the CPU (it normally is a few
-    /// percent) or whether the load is elsewhere (disk, antivirus, network).
+    /// While something downloads, one line every 30 s in the log: how much CPU PDM itself used, its memory, its speed and how
+    /// long its window needed at most to react. If the PC feels slow during downloads, the log shows whether PDM is the one
+    /// using the CPU (it normally is a few percent) or whether the load is elsewhere (disk, antivirus, network).
     /// </summary>
     private void LogLoad()
     {
@@ -605,10 +609,13 @@ internal sealed class PdmApp : Application
             if (_loadSince is { } since)
             {
                 var share = (cpu - _loadCpu).TotalSeconds / (now - since).TotalSeconds / Environment.ProcessorCount * 100;
-                Log.Info($"Load: PDM CPU {share:0.0}% of the PC, memory {me.WorkingSet64 / (1024 * 1024)} MB, threads {me.Threads.Count}, " +
+                static long MB(long bytes) => bytes / (1024 * 1024);
+                Log.Info($"Load: PDM CPU {share:0.0}% of the PC, memory {MB(me.WorkingSet64)} MB (its own {MB(me.PrivateMemorySize64)} MB, .NET's part " +
+                         $"{MB(GC.GetGCMemoryInfo(GCKind.Any).TotalCommittedBytes)} MB), window reacted within {Manager.LongestWait.TotalMilliseconds:0} ms, threads {me.Threads.Count}, " +
                          $"downloads {Manager.ActiveCount}, speed {Ui.Speed(Manager.TotalSpeed)}, low priority {(GentleMode.IsOn ? "on" : "off")}");
             }
             (_loadSince, _loadCpu) = (now, cpu);
+            Manager.LongestWait = TimeSpan.Zero;
         }
         catch { }
     }
@@ -833,6 +840,7 @@ internal sealed class PdmApp : Application
         _scheduleTimer?.Stop();
         SetClipboardMonitor(false);
         try { await Manager.ShutdownAsync(); } catch (Exception ex) { Log.Error("Shutdown", ex); }
+        await _settingsSaved;
         Manager.Dispose();
         _pipe?.Dispose();
         Tray.Dispose();
@@ -858,6 +866,7 @@ internal sealed class PdmApp : Application
     {
         // Windows is logging off: save progress so downloads resume next time.
         try { Manager.SaveNow(); } catch { }
+        _settingsSaved.Wait(TimeSpan.FromSeconds(3));
         Log.Info("Windows is ending the session");
         Log.Flush();
         // WPF closes PDM now: no question about running downloads in the way of Windows.

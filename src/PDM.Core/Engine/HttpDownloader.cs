@@ -241,12 +241,19 @@ public sealed class HttpDownloader
         finally { Interlocked.Decrement(ref _waitingToRetry); }
     }
 
-    /// <summary>Settings of the open partial file: gaps allowed (fast far-away writes), low disk priority.</summary>
-    private void PrepareFile(SafeFileHandle file)
+    /// <summary>
+    /// The open partial file gets its full length, may have gaps (fast far-away writes) and a low disk priority. A busy disk can
+    /// take seconds for this: never under the lock, which the window's thread needs to show the progress.
+    /// </summary>
+    private void PrepareFile(SafeFileHandle file, long length)
     {
+        var began = Stopwatch.GetTimestamp();
         var gaps = NativeFile.TrySetSparse(file, true);
         _closePieces = _options.KeepWritesClose ?? (OperatingSystem.IsWindows() && !gaps);
         GentleMode.ApplyTo(file);
+        if (RandomAccess.GetLength(file) != length) RandomAccess.SetLength(file, length);
+        var took = Stopwatch.GetElapsedTime(began).TotalSeconds;
+        if (took > 0.5) Log.Info($"Busy disk: preparing a file took {took:0.0} s");
     }
 
     /// <summary>PDM's own connection; with a route, the browser can take its place.</summary>
@@ -557,8 +564,7 @@ public sealed class HttpDownloader
         }
 
         _file = File.OpenHandle(_job.TempPath!, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, FileOptions.Asynchronous);
-        PrepareFile(_file);
-        if (RandomAccess.GetLength(_file) != _job.TotalBytes) RandomAccess.SetLength(_file, _job.TotalBytes);
+        PrepareFile(_file, _job.TotalBytes);
 
         lock (_lock)
         {
@@ -687,6 +693,7 @@ public sealed class HttpDownloader
             _job.TempPath = ResolveTempPath?.Invoke(info) ?? _job.TempPath ?? throw new InvalidOperationException("No target path.");
 
             _file = File.OpenHandle(_job.TempPath, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, FileOptions.Asynchronous);
+            if (info.TotalBytes > 0) PrepareFile(_file, info.TotalBytes);
             Seg first;
             lock (_lock)
             {
@@ -699,8 +706,6 @@ public sealed class HttpDownloader
                 _segs.Clear();
                 if (_total > 0)
                 {
-                    PrepareFile(_file);
-                    RandomAccess.SetLength(_file, _total);
                     first = new Seg { Start = 0, End = _total - 1, Pos = 0 };
                     _segs.Add(first);
                     if (_rangesOk && _closePieces) CutPiece(first);

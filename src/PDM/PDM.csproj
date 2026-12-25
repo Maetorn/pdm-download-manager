@@ -20,8 +20,9 @@
     <!-- DPI awareness is set in app.manifest for WPF; the WinForms analyzer only covers WinForms apps. -->
     <NoWarn>$(NoWarn);WFO0003</NoWarn>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
-    <!-- Low memory: no background GC thread; the heap stays small (a download manager allocates little). -->
-    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <!-- .NET cleans up in the background. Switched off (until 1.2.40, to save a thread) it lets up to 200 MB of garbage pile
+         up first, and then the window stands still meanwhile. -->
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
     <ServerGarbageCollector>false</ServerGarbageCollector>
     <!-- Test build only (CI "ui-tour"): adds UiTour.cs, which screenshots every window. Never set for releases. -->
     <DefineConstants Condition="'$(UiTour)' == 'true'">$(DefineConstants);UI_TOUR</DefineConstants>

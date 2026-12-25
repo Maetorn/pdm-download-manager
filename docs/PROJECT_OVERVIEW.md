@@ -193,6 +193,10 @@ docs/PROJECT_OVERVIEW.md        This file
   in the background, files are flushed by the engine's own threads. Only the shutdown saves synchronously.
 - Saves nobody waits for are merged: at most one a second, less often when the disk is slow. Hundreds of links that are
   added, finished or removed together cost a few saves, not hundreds.
+- How PDM ends (`App.ExitAsync`): running downloads are stopped and saved, then the window closes. PDM asks first only when the
+  user ends it; while that question is open, setup, an update (`PDM.exe --exit`) or signing out of Windows end it all the same. A
+  process without its window could neither be started again nor updated, so whatever hangs, it is over after 12 seconds (setup
+  waits 15, the updater 30), or 60 when the user ended it.
 
 ### 4.2 Data on disk (`%LOCALAPPDATA%\PDM`)
 

@@ -59,6 +59,7 @@ internal static partial class Program
             await RunAsync("PDM.exe: the list cannot be written → the browser downloads the file itself, nothing stays in PDM; works again → PDM takes it", Contained(TestAppListNotWritten));
             await RunAsync("PDM.exe: 500 links at once with 10,000 records → never more at once than allowed, the window goes on answering", Contained(TestAppManyLinks));
             await RunAsync("PDM.exe: big files at full speed, one after another → memory stays, the window goes on answering, SHA-256", Contained(TestAppFullSpeed));
+            await RunAsync("PDM.exe: the taskbar does not answer for a while → the window and the download go on", Contained(TestAppFrozenTaskbar));
             await RunAsync("PDM.exe: setup or Windows ends it while it asks about a running download → it ends, and goes on with the download next time", Contained(TestAppEndedWhileAsking));
             await RunAsync("PDM.exe: not running → a click in the browser starts it", TestAppStartedByBrowser);
             await RunAsync("PDM.exe: closed by the user → stays closed, the browser downloads the file itself", TestAppClosedByUser);
@@ -518,10 +519,10 @@ internal static partial class Program
         }
 
         /// <summary>The longest since this was last asked, in milliseconds. From five seconds on Windows itself says "not responding".</summary>
-        public double Longest()
+        public double Longest(double limit = 5000)
         {
             var longest = new TimeSpan(Interlocked.Exchange(ref _longest, 0)).TotalMilliseconds;
-            Assert(longest < 5000, $"the window did not react for {longest:F0} ms");
+            Assert(longest < limit, $"the window did not react for {longest:F0} ms");
             return longest;
         }
 
@@ -578,12 +579,29 @@ internal static partial class Program
 
     private static async Task TestAppFullSpeed()
     {
+        await StopAppAsync(); // what the tests before have left in its memory does not count
+        var (reacted, memory) = await FullSpeedAsync();
+        Assert(memory[2] < memory[0] + 60, "memory grows");
+        Assert(reacted < 2000, "the window stands still");
+    }
+
+    /// <summary>What PDM has noted since then about its load and about what kept it waiting.</summary>
+    private static void NoteLoad(int since)
+    {
+        foreach (var line in LogText()[since..].Split('\n').Where(l => Regex.IsMatch(l, "Load:|stood still|taskbar took|Busy disk"))) Note("log:" + line.TrimEnd()[23..]);
+    }
+
+    /// <summary>How long the window needed to react at most (ms), and the most memory in the first, second and last third (MB).</summary>
+    private static async Task<(double Reacted, double[] Memory)> FullSpeedAsync()
+    {
         const long size = 1_000_000_000;
         const int files = 8;
         if (new DriveInfo(Path.GetPathRoot(_work)!).AvailableFreeSpace < 1.5 * files * size) throw new SkippedException("not enough free space");
         var main = await ShowMainAsync();
+        await AnswersAsync();
         using var pdm = AppProcesses().Single();
         var folder = Path.Combine(_work, "app", "saved by PDM", "Programs");
+        var logged = LogText().Length;
         await DownloadAllAsync(files, $"/file/{size}/big${{i}}.bin");
         using var watch = new WindowWatch(main);
         var clock = Stopwatch.StartNew();
@@ -595,7 +613,7 @@ internal static partial class Program
             pdm.Refresh();
             seen.Add((pdm.PrivateMemorySize64 / 1048576.0, pdm.HandleCount));
         }
-        var (seconds, longest) = (clock.Elapsed.TotalSeconds, watch.Longest());
+        var (seconds, longest) = (clock.Elapsed.TotalSeconds, watch.Longest(double.PositiveInfinity));
         pdm.Refresh();
         cpu = pdm.TotalProcessorTime - cpu;
         Eq(files, Directory.GetFiles(folder, "big*.bin").Length, "all there");
@@ -604,10 +622,51 @@ internal static partial class Program
              $"PDM's own memory at most {Most(0):F0} MB in the first third, {Most(1):F0} and {Most(2):F0} MB in the others; {seen[0].Handles} to {seen.Max(s => s.Handles)} handles, " +
              $"{seen[^1].Handles} at the end; the window reacted within {longest:F0} ms");
         Note(Steps("big"));
-        Assert(Most(2) < Most(0) + 60, "memory grows");
+        NoteLoad(logged);
         foreach (var i in new[] { 0, files - 1 }) Eq(TestServer.ExpectedSha(size), Sha(Path.Combine(folder, $"big{i}.bin")), "sha256");
         foreach (var file in Directory.GetFiles(folder, "big*.bin")) File.Delete(file);
         await PressAsync(MainTitle, "Clear Completed", stays: true);
+        return (longest, [Most(0), Most(1), Most(2)]);
+    }
+
+    private static async Task TestAppFrozenTaskbar() => Assert(await FrozenTaskbarAsync() < 1000, "the window waits for the taskbar");
+
+    /// <summary>How long the window needed to react at most (ms) while a download ran and the taskbar did not answer.</summary>
+    private static async Task<double> FrozenTaskbarAsync()
+    {
+        const int size = 8_000_000; // takes 25 seconds
+        var main = await ShowMainAsync();
+        await AnswersAsync();
+        var url = $"{_srv.BaseLocalhost}/file/{size}/frozen.zip?mode=crawl";
+        _srv.ResetCounters();
+        StartApp(url);
+        await PressAsync("New Download", "Download", "MB");
+        Assert(await Until(() => _srv.BytesServed > 1_000_000, 20), "the download runs");
+        var logged = LogText().Length;
+        var sent = _srv.BytesServed;
+        var reacted = await ReactionWithoutTaskbarAsync(main);
+        Note($"the window reacted within {reacted:F0} ms, {(_srv.BytesServed - sent) / 1000:N0} KB arrived meanwhile");
+        var item = await DownloadedAsync(url);
+        Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256");
+        await PressAsync(DoneWindow, "Close");
+        NoteLoad(logged);
+        return reacted;
+    }
+
+    /// <summary>
+    /// The taskbar does not answer for eight seconds, as on a PC that is very busy (its program is stopped meanwhile). Everything
+    /// that changes PDM's icon near the clock is a question to it. Returns how long the window needed to react at most (ms).
+    /// </summary>
+    private static async Task<double> ReactionWithoutTaskbarAsync(IntPtr window)
+    {
+        var taskbar = FindWindowW("Shell_TrayWnd", null);
+        if (taskbar == default || GetWindowThreadProcessId(taskbar, out var id) == 0) throw new SkippedException("this Windows shows no taskbar");
+        using var program = Process.GetProcessById(id);
+        using var watch = new WindowWatch(window);
+        NtSuspendProcess(program.Handle);
+        try { await Task.Delay(8000); }
+        finally { NtResumeProcess(program.Handle); }
+        return watch.Longest(double.PositiveInfinity);
     }
 
     private static async Task TestAppIdle()
@@ -762,6 +821,10 @@ internal static partial class Program
         await ExtensionSaysAsync("1", "globalThis.first = 1");
         await OpenPopupAsync();
         await ExtensionSaysAsync(VersionIn(manifest) + " undefined 0.0.1", "chrome.storage.local.get('reloadTried').then((s) => [s.reloadTried, typeof first, chrome.runtime.getManifest().version].join(' '))");
+        // Only for one run, to compare: the release where this version has been improved.
+        foreach (var (what, measure) in new (string, Func<Task>)[] { ("the taskbar does not answer", FrozenTaskbarAsync), ("full speed", FullSpeedAsync) })
+            try { Note($"the release, {what}:"); await measure(); }
+            catch (Exception ex) { Note($"the release: {ex.Message}"); }
         const int size = 10_000_000; // takes 15 seconds
         var path = $"/file/{size}/across.zip?mode=cookie,crawl";
         var page = await OpenSiteAsync();
@@ -854,7 +917,7 @@ internal static partial class Program
     }
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    private static extern IntPtr FindWindowW(string? className, string title);
+    private static extern IntPtr FindWindowW(string? className, string? title);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string? className, string? title);
@@ -881,4 +944,10 @@ internal static partial class Program
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern bool EnumWindows(WindowSeen seen, nint state);
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtSuspendProcess(IntPtr process);
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtResumeProcess(IntPtr process);
 }
