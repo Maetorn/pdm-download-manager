@@ -15,6 +15,8 @@ jobs:
   windows:
     runs-on: windows-latest
     timeout-minutes: 40
+    # GitHub sends an e-mail for every failed run. On a work branch a failed job is only marked as failed, for the one who works there.
+    continue-on-error: ${{ github.ref != 'refs/heads/main' }}
     # Read-only: the build downloads and runs tools (NuGet runtime packs, optional web-ext), so it cannot
     # change the repository or its releases. Only the small release job below can write.
     permissions:
