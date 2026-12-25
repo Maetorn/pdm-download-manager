@@ -66,15 +66,15 @@ src/PDM.Core/                   Engine and everything without UI (also used by t
   BatchPattern.cs               "file[001-120].jpg" / "[a-z]" expansion
   DiskSpace.cs                  Free-space checks, disk-full error code
   GentleMode.cs                 Low CPU, memory and disk priority while PDM works (without Windows' memory cap)
-  History.cs                    Finished downloads + per-day totals (history.json), debounced saves
+  History.cs                    Finished downloads + per-day totals (history.json), read and written in the background
   ListTransfer.cs               Export/import of the list (.txt links / .json)
   Log.cs                        File logger with secret scrubbing, 7-day retention; writes in the background
   NativeFile.cs                 Preallocated file handles for segmented writes
   PdmJson.cs                    System.Text.Json source-generation context
   RecycleBin.cs                 Delete to Recycle Bin
   SiteGrabber.cs                Breadth-first crawl of pages for file links (http/https HTML only, size caps)
-  Store.cs                      Atomic JSON save with .bak (settings.json, downloads.json, history.json); ListSaver
-                                writes the download list in the background
+  Store.cs                      Atomic JSON save with .bak (settings.json, downloads.json, history.json); BackgroundSaver
+                                writes the download list and the settings in the background
   Engine/
     AddRequest.cs               What a new download asks for (URL, name, folder, cookies, referrer, queue…)
     Cookies.cs                  Cookie data from the extension; per-host container rules
@@ -129,7 +129,8 @@ src/PDM/                        WPF app
   SetupWindow.cs                Installer UI; ExtensionGuideWindow (how to load the extension per browser)
   Installer.cs                  Per-user install/uninstall (no admin)
   UpdateService.cs              Update timer, download, swap-on-idle, restart
-  Tray.cs                       Notification-area icon, menu, balloons (many at once become one)
+  Tray.cs                       Notification-area icon on a thread of its own, menu, balloons (many at once become one)
+  Standstills.cs                A line in the log for whatever kept the window from reacting for half a second or longer
   Theme.cs                      Light/dark brushes and implicit styles
   Ui.cs                         PdmWindow base class and small UI helpers
   Native.cs                     Win32 calls (dark title bar, foreground, shell icons, power requests)
@@ -151,7 +152,7 @@ extension/firefox/manifest.json Firefox manifest (event page, add-on ID); other 
 tests/PDM.Tests/                Console test runner
   Program.cs                    The tests of engine, manager, video, bridge, security; RelayTests.cs: browser route
   BrowserTests.cs               13 tests of the extension in a real browser (RealBrowser.cs starts and controls it)
-  AppTests.cs                   18 tests of the finished PDM.exe with a real browser (build servers only)
+  AppTests.cs                   20 tests of the finished PDM.exe with a real browser (build servers only)
   ListTests.cs                  What the list must never do: lose progress, mix up files, start too much, report too early
   TestServer.cs                 Local HTTP server that plays the internet
   FakeBrowser.cs, FakeYtDlp.cs  Stand-ins for the extension and for yt-dlp
@@ -189,8 +190,12 @@ docs/PROJECT_OVERVIEW.md        This file
 - The engine (`HttpDownloader`, tool runners) works on its own copies and posts results back through the
   `SynchronizationContext`.
 - The manager's 1-second tick is skipped when nothing is active. The main window does no list work while hidden.
-- The window's thread never waits for the disk: it only copies the list, `ListSaver` turns the copy into JSON and writes it
-  in the background, files are flushed by the engine's own threads. Only the shutdown saves synchronously.
+- The window's thread never waits for the disk: it only copies the list or the settings, `BackgroundSaver` turns the copy into
+  JSON and writes it in the background (each file has its own lock), the history is read and written there, too, and files are
+  prepared and flushed by the engine's own threads. Only the shutdown waits for the saving.
+- Nor does it wait for another program: the icon near the clock lives on a thread of its own (`Tray`), because every change of
+  it is a call into the taskbar, for which Windows waits some seconds when that is busy.
+- While PDM works at low priority (§8) the window's thread keeps the priority that threads of ordinary programs have.
 - Saves nobody waits for are merged: at most one a second, less often when the disk is slow. Hundreds of links that are
   added, finished or removed together cost a few saves, not hundreds.
 - How PDM ends (`App.ExitAsync`): running downloads are stopped and saved, then the window closes. PDM asks first only when the
@@ -241,7 +246,9 @@ a backup) is tried again, for about two seconds when writing and one when readin
    **A web page in place of the file** (an expired link, a login page, a country block) is an error of its own: the page is
    not saved as the file, and what is already downloaded is kept for a refreshed address.
 8. **Finish:** rename to the final name (auto-rename on conflict), Attachment Services (Mark-of-the-Web + AV
-   scan), optional SHA-256 verification, history record, optional auto-extract (two archives at a time). A queue is finished
+   scan), optional SHA-256 verification, history record, optional auto-extract (two archives at a time). Windows does not rename
+   a file that is open: the engine is only done when a save that is still being written out on a busy disk has ended, and another
+   program that has the file open (a virus scanner, a backup) is waited for, up to a minute. A queue is finished
    when nothing in it runs, waits for its turn, for a retry or for the browser. An after-queue action (exit, sleep, shut down)
    also waits until the last archive is unpacked, and its countdown ends when PDM gets something to do.
 9. **How many at once:** a single download the user starts begins at once. Several (a page's links, a list, "Download again" for
@@ -485,25 +492,27 @@ PDM can only ask over a connection the extension opened itself, to the host it i
 
 - **Local build:** `powershell -ExecutionPolicy Bypass -File build.ps1`. The output goes to `dist\` (see
   BUILD.md).
-- **Tests:** `tests/PDM.Tests`, a console runner, 107 tests (`--part=1/4` runs every fourth one, `--only=text`
+- **Tests:** `tests/PDM.Tests`, a console runner, 109 tests (`--part=1/4` runs every fourth one, `--only=text`
   those with the text in their name). They cover:
   - file names, bridge validation, Firefox manifests, languages;
   - yt-dlp arguments and format choice, cookies, updater parsing;
   - batch patterns, retries, disk space, security helpers, settings migration;
   - queues, archives, history, export/import, proxy and site logins, the grabber, conversion;
   - an end-to-end engine against the local test server (parallel, no-range, bounded, drops, pause/resume,
-    changed file, 429, 404/403, chunked, redirects, cookies, speed limit);
+    changed file, 429, 404/403, chunked, redirects, cookies, speed limit, a busy disk and a file in use at the end);
   - the manager end to end, job objects, IPC, and the native host exe;
-  - the list: downloads of the same name, a crash at a bad moment, 500 links with 10,000 entries, saving when the file is in use;
+  - the list: downloads of the same name, a crash at a bad moment, 500 links with 10,000 entries, saving when the file is in use,
+    the window's thread and a busy disk;
   - downloads through the browser with a stand-in for the extension: when it takes over, waiting, coming back, flow control,
     cookies and redirects, yt-dlp's proxy.
   - On Linux 3 Windows-only tests fail and 9 are skipped; everything else runs.
 - **Tests with a real browser** (`--browser=<path of the browser>`): 13 tests of the extension in it, with PDM's engine at the
   other end. They run with Edge on every change of a work branch (`browser.yml`) and on Linux with any Chromium. With `--app=<PDM-Setup.exe>`
-  17 more operate the finished program from outside, through Windows' interface for screen readers: setup, hand-over, window,
-  download through the browser, cancelling twice, a list that cannot be written, 500 links at once, 8 GB at full speed,
-  starting and closing PDM, setup or Windows ending it while it asks a question, setup again, uninstall with and without the settings. With `--published=<PDM-Setup.exe>` 2 more take the newest release to this version, during a download, and this
-  version to that release. These only start where PDM has never been used.
+  18 more operate the finished program from outside, through Windows' interface for screen readers: setup, hand-over, window,
+  download through the browser, cancelling twice, a list that cannot be written, 500 links at once, 8 GB at full speed, a
+  taskbar that does not answer, starting and closing PDM, setup or Windows ending it while it asks a question, setup again,
+  uninstall with and without the settings. With `--published=<PDM-Setup.exe>` 2 more take the newest release to this version,
+  during a download, and this version to that release. These only start where PDM has never been used.
 - **UI tour:** `ui-tour.yml` builds with `-p:UiTour=true` and runs `PDM.exe --ui-tour <dir> <lang> <theme>` for
   5 languages × light/dark. It produces 330 screenshots and a report of text that is cut, clipped by a parent or
   below 3:1 contrast. The last run reported none.
@@ -522,10 +531,16 @@ PDM can only ask over a connection the extension opened itself, to the host it i
   notification for everything that ends within ten seconds (measured with 500 links and 10,000 entries, see TEST_RESULTS.md).
 - The log is written in the background: a virus scanner or a busy disk holds up no window. Each finished download is logged with
   the time until the server answered, the time for loading, and the time for renaming and the virus scan.
-- When idle in the tray the app runs a GC and trims its working set. GC is non-concurrent and workstation.
+- The log also says how long the window needed to react at most ("Load:" line, every 30 s while something downloads) and names
+  whatever kept it busy for half a second or longer ("The window stood still …"), a taskbar that took long to answer, and a disk
+  that was busy when a file was prepared.
+- When idle in the tray the app runs a GC and trims its working set. GC is workstation and concurrent: the non-concurrent one of
+  earlier versions saved a thread, but let up to 200 MB of garbage pile up and stopped the window while it cleaned up.
+- The list is written piece by piece, never as one text in memory (10,500 entries are 6 MB).
 - Disk writes are batched (≤1 MB / 250 ms). Buffers come from `ArrayPool`.
-- While it downloads, unpacks or converts, PDM lowers its CPU, memory and disk priority (`GentleMode`). Windows' own background mode is not
-  used: it caps the process at about 31 MB of RAM and makes it page all the time (measured, see TEST_RESULTS.md).
+- While it downloads, unpacks or converts, PDM lowers its CPU, memory and disk priority (`GentleMode`), except for the window's
+  thread. Windows' own background mode is not used: it caps the process at about 31 MB of RAM and makes it page all the time
+  (measured, see TEST_RESULTS.md).
 - Segment bars redraw only when something visible changed; minimized progress windows only update their title.
 - `PDM.exe` is uncompressed single-file with ReadyToRun, so it maps straight from disk and starts faster.
 - Downloads through the browser cost nothing while they are not needed: no connection, no listeners in the extension, no

@@ -120,9 +120,9 @@ Without a signature "Add to Firefox" opens `about:debugging`: use **Load Tempora
 - **Keeps the PC responsive:** while downloads run, PDM works at low CPU, disk and memory priority, so typing, browsing
   and games come first and downloads use what is left. Settings → General can turn it off.
 - **When something is slow:** the log (`%LOCALAPPDATA%\PDM\logs`) tells whether PDM or something else (disk, antivirus,
-  network) is the reason. While something downloads it gets one "Load:" line every 30 s with PDM's CPU share, memory and
-  speed, and for each finished file it says how long the server's answer, the loading, and the renaming with the virus
-  scan took.
+  network) is the reason. While something downloads it gets one "Load:" line every 30 s with PDM's CPU share, memory,
+  speed and how long its window needed to react; a line "The window stood still …" names what kept it busy. For each
+  finished file it says how long the server's answer, the loading, and the renaming with the virus scan took.
 - **Speed limit:** the toolbar's Speed Limit button (and the tray item) opens a menu: no limit, 512 KB/s, 1, 2, 5,
   10 MB/s or a value of your own, with the current choice ticked. The button shows the value while a limit is on, and
   the download windows say that a global limit is active.

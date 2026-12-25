@@ -34,6 +34,10 @@ internal static class NativeFile
         else RandomAccess.FlushToDisk(handle);
     }
 
+    /// <summary>Another program has the file open, or is just about to delete it.</summary>
+    public static bool IsInUse(Exception ex) => // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, ERROR_ACCESS_DENIED
+        OperatingSystem.IsWindows() && ex is IOException or UnauthorizedAccessException && (ex.HResult & 0xFFFF) is 0x20 or 0x21 or 5;
+
     public static bool IsDiskFull(Exception ex) =>
         ex is IOException io && ((io.HResult & 0xFFFF) is 0x70 or 0x27); // ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL
 

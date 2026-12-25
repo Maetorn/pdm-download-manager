@@ -102,6 +102,8 @@ public sealed class EngineOptions
     public int BufferSize { get; set; } = 1024 * 1024;
     /// <summary>Test hook: delay multiplier for retries (1 = normal).</summary>
     public double RetryDelayScale { get; set; } = 1.0;
+    /// <summary>Test hook: runs while <see cref="HttpDownloader.Checkpoint"/> forces the file to the disk (seconds on a busy one).</summary>
+    public Action? WhileFlushing { get; set; }
     /// <summary>
     /// Largest byte range asked for in one request (0 = a whole segment at once). Some servers (YouTube) slow down
     /// big ranges, so each connection then walks its segment in pieces of this size, back to back.
@@ -225,13 +227,29 @@ public sealed class HttpDownloader
     public List<SegmentState> Checkpoint()
     {
         var snap = SnapshotSegments();
-        var f = _file;
         var bytes = snap.Sum(s => s.Position - s.Start);
-        if (f == null || bytes == _flushedBytes) return snap; // nothing new since the last time
-        GentleMode.RunInBackground(() => { try { NativeFile.Flush(f); } catch { } });
-        _flushedBytes = bytes;
+        lock (_flushing)
+        {
+            if (_file is not { } file || bytes == _flushedBytes) return snap; // nothing new since the last time
+            GentleMode.RunInBackground(() =>
+            {
+                try
+                {
+                    _options.WhileFlushing?.Invoke();
+                    NativeFile.Flush(file);
+                }
+                catch { }
+            });
+            _flushedBytes = bytes;
+        }
         return snap;
     }
+
+    /// <summary>
+    /// Held while a checkpoint forces the file to the disk, and to close it. Windows closes a file only when that has ended, however
+    /// long the disk takes, and until then a finished download could not get its final name.
+    /// </summary>
+    private readonly object _flushing = new();
 
     /// <summary>Waits before the next attempt; <see cref="IsRetrying"/> tells the UI.</summary>
     private async Task WaitToRetryAsync(TimeSpan delay, CancellationToken ct)
@@ -458,8 +476,11 @@ public sealed class HttpDownloader
             // What a stopped download has must be on the disk before the list says so. (A finished one has been written already;
             // forcing it out a second time only keeps the disk busy.)
             try { if (_file != null && !_finished) NativeFile.Flush(_file); } catch { }
-            _file?.Dispose();
-            _file = null;
+            lock (_flushing)
+            {
+                _file?.Dispose();
+                _file = null;
+            }
             _client?.Dispose();
             _client = null;
         }

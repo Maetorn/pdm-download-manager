@@ -99,6 +99,7 @@ internal static partial class Program
         await RunAsync("3b Resume after server file changed → restarts from zero", TestChangedOnResume);
         await RunAsync("3c Resume when the server dropped its ETag (same size, new bytes) → restarts, no mix", TestEtagGoneOnResume);
         await RunAsync("3d A web page in place of the file: says so, saves nothing, keeps what is there", TestPageInstead);
+        await RunAsync("3e The disk is busy, or a virus scanner has the finished file open → it gets its name all the same, a little later", TestFileInUse);
         await RunAsync("7a Connection drops → retries, hash OK", TestDrops);
         await RunAsync("7b 429 + Retry-After → waits and succeeds", Test429);
         await RunAsync("7c 404 → fails with HTTP 404", Test404);
@@ -228,7 +229,7 @@ internal static partial class Program
         if (ex.GetType() != typeof(Exception)) foreach (var line in (ex.StackTrace ?? "").Split('\n').Take(5)) Report.Add("      " + line.Trim()); // not from a check in the test
         // What PDM itself wrote down shortly before usually explains it.
         Log.Flush();
-        try { foreach (var line in Directory.GetFiles(AppPaths.LogDir, "*.log").SelectMany(File.ReadLines).TakeLast(6)) Report.Add("      log: " + line); } catch (IOException) { }
+        try { foreach (var line in Directory.GetFiles(AppPaths.LogDir, "*.log").SelectMany(File.ReadLines).TakeLast(25)) Report.Add("      log: " + line); } catch (IOException) { }
         Console.Write('F');
     }
 
@@ -1108,6 +1109,42 @@ internal static partial class Program
         var (o, p, _) = await Download(job.Url.AbsoluteUri, 4, job);
         Assert(o.Completed, "completed: " + o);
         Eq(TestServer.ExpectedSha(size, 2), Sha(p), "new content, not a mix");
+    }
+
+    private static async Task TestFileInUse()
+    {
+        // The last byte arrives while PDM is forcing the file to a busy disk. Windows would keep the file open until that has ended.
+        const long size = 6L * 1024 * 1024;
+        using ManualResetEventSlim writing = new(), written = new();
+        var path = Path.Combine(_work, "busy disk.bin");
+        var options = new EngineOptions { Connections = 4, WhileFlushing = () => { writing.Set(); written.Wait(20_000); } };
+        var dl = new HttpDownloader(new DownloadJob { Url = new Uri($"{_srv.Base}/file/{size}?mode=slow") }, options) { ResolveTempPath = _ => path };
+        var run = dl.RunAsync(CancellationToken.None);
+        Assert(await Until(() => dl.Downloaded > size / 4, 20), "it runs");
+        var checkpoint = Task.Run(dl.Checkpoint);
+        Assert(writing.Wait(10_000), "a checkpoint");
+        Assert(await Until(() => dl.Downloaded == size, 20), "all there");
+        await Task.Delay(500);
+        Assert(!run.IsCompleted, "not done while the file is still open");
+        written.Set();
+        Assert((await run).Completed, "completed");
+        File.Move(path, path + ".done");
+        Eq(TestServer.ExpectedSha(size), Sha(path + ".done"), "sha256");
+        await checkpoint;
+
+        // Something else has it open for some seconds. (Only Windows refuses a new name then.)
+        using var list = new TestList("in use");
+        var item = list.Add($"{_srv.Base}/file/{size}/scanned.zip?mode=slow");
+        Assert(await Until(() => item.DownloadedBytes > 0, 20), "it runs, too");
+        using (new FileStream(item.PartFile!, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            Assert(await Until(() => item.Status is not (DownloadStatus.Connecting or DownloadStatus.Downloading), 20), "loaded");
+            await Task.Delay(2500);
+            if (OperatingSystem.IsWindows()) Eq(DownloadStatus.Processing, item.Status, "it waits: " + item.Error);
+        }
+        await list.Reaches(item, DownloadStatus.Completed, 20);
+        Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256 of the second");
+        Eq(0, list.PartialFiles.Length, "nothing left over");
     }
 
     /// <summary>A login, an expired link or a notice of the provider comes with status 200, as if it were the file.</summary>

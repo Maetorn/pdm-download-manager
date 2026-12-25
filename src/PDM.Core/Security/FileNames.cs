@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Text;
 
@@ -94,11 +95,15 @@ public static class FileNames
         return $"{stem} ({Guid.NewGuid():N}){ext}";
     }
 
-    /// <summary>Moves a finished file into its folder: under this name or, when something else has it, the next free one
-    /// ("a (1).zip"). Never over another file, also when two downloads finish at the same moment. Returns the new path.</summary>
+    /// <summary>
+    /// Moves a finished file into its folder: under this name or, when something else has it, the next free one ("a (1).zip"). Never
+    /// over another file, also when two downloads finish at the same moment. Another program that has the file open, such as a virus
+    /// scanner or a backup, is waited for, up to a minute. Returns the new path.
+    /// </summary>
     public static string MoveUnique(string file, string folder, string fileName)
     {
-        for (var attempt = 0; ; attempt++)
+        var began = Stopwatch.GetTimestamp();
+        for (int taken = 0, inUse = 0; ;)
         {
             var target = CombineInside(folder, MakeUnique(folder, fileName));
             try
@@ -106,7 +111,12 @@ public static class FileNames
                 File.Move(file, target);
                 return target;
             }
-            catch (IOException ex) when (attempt < 100 && File.Exists(target) && !DiskSpace.IsDiskFull(ex)) { } // taken just now
+            catch (IOException ex) when (taken < 100 && File.Exists(target) && !DiskSpace.IsDiskFull(ex)) { taken++; } // just now
+            catch (Exception ex) when (NativeFile.IsInUse(ex) && Stopwatch.GetElapsedTime(began) < TimeSpan.FromMinutes(1))
+            {
+                if (inUse++ == 5) Log.Info($"Another program has {Path.GetFileName(file)} open: waiting for it");
+                Thread.Sleep(200);
+            }
         }
     }
 
