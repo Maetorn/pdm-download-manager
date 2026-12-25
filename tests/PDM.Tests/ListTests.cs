@@ -57,6 +57,7 @@ internal static partial class Program
         public void Dispose()
         {
             Do(m => m.PauseAll());
+            Do(m => m.SaveAtOnce()).Wait(20_000); // nothing writes the list any more when the next test begins
             Manager.Dispose();
         }
     }
@@ -269,16 +270,34 @@ internal static partial class Program
         Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256");
     }
 
+    /// <summary>The user removes a running download and ends PDM at once, while the disk is busy with its file.</summary>
+    private static async Task TestRemoveThenExit()
+    {
+        using var written = new ManualResetEventSlim();
+        using var list = new TestList("remove-exit", whileFlushing: () => written.Wait(20_000));
+        var item = list.Add($"{_srv.Base}/file/{24 * 1024 * 1024}?mode=slow");
+        Assert(await Until(() => item.DownloadedBytes > 1_000_000, 20) && list.PartialFiles.Length == 1, "it runs");
+        list.Do(m => m.SaveNow()); // gives up after 3 seconds, the writing goes on
+        list.Do(m => m.Remove(item, deleteFile: false));
+        var exit = list.Do(m => m.ShutdownAsync());
+        await Task.Delay(500);
+        Assert(!exit.IsCompleted, "PDM ends when the file is gone");
+        written.Set();
+        await exit;
+        Eq(0, list.PartialFiles.Length, "left in the folder");
+    }
+
     /// <summary>After a slow save PDM waits before the next one. A crash in that time must not cost a big file that is finished.</summary>
     private static async Task TestBigFileSavedAtOnce()
     {
         const long size = 100_000_000;
         using var list = new TestList("big-file");
-        var inTheWay = Directory.CreateDirectory(Store.DownloadsPath + ".tmp");
+        DirectoryInfo? there = null; // not while the list is just being written
+        Assert(await Until(() => { try { there = Directory.CreateDirectory(Store.DownloadsPath + ".tmp"); } catch (IOException) { } return there != null; }, 10), "in the way");
         var clock = Stopwatch.StartNew();
         var save = list.Do(m => m.Save());
         await Task.Delay(1000);
-        inTheWay.Delete();
+        there!.Delete();
         Assert(await save && clock.Elapsed.TotalSeconds > 1.5, $"a slow save: {clock.Elapsed.TotalSeconds:F1} s");
 
         var item = list.Add($"{_srv.Base}/file/{size}/big.iso");

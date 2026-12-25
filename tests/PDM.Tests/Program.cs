@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -124,6 +126,7 @@ internal static partial class Program
         await RunAsync("List: from before 1.2.41 → a half-finished download goes on, another of the same name does not take its file", TestOldList);
         await RunAsync("List: Windows shuts down while a half-finished download is connecting → its progress is saved", TestSaveWhileConnecting);
         await RunAsync("List: Windows shuts down while the disk is busy → PDM is not in its way, the saved progress is what is on the disk", TestSaveOnBusyDisk);
+        await RunAsync("List: a running download is removed and PDM ends at once, on a busy disk → nothing is left in the folder", TestRemoveThenExit);
         await RunAsync("List: a big file is called finished on the disk at once, also after a slow save", TestBigFileSavedAtOnce);
         await RunAsync("Queues: a queue with 1-at-a-time runs its downloads one after another, then reports finished", TestQueueOneAtATime);
         await RunAsync("Queues: stopping a queue is not \"finished\" (no sleep/shutdown), and no auto retry restarts it", TestQueueStopIsNotFinished);
@@ -1158,6 +1161,26 @@ internal static partial class Program
         await list.Reaches(item, DownloadStatus.Completed, 20);
         Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256 of the second");
         Eq(0, list.PartialFiles.Length, "nothing left over");
+
+        // A folder PDM may not write to: that will not change, so no long wait before the error.
+        if (!OperatingSystem.IsWindows()) return;
+        var closed = Directory.CreateDirectory(Path.Combine(_work, "closed"));
+        var (rules, no) = (closed.GetAccessControl(), new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.Write, AccessControlType.Deny));
+        rules.AddAccessRule(no);
+        closed.SetAccessControl(rules);
+        var clock = Stopwatch.StartNew();
+        try
+        {
+            FileNames.MoveUnique(item.FullPath, closed.FullName, "a.zip");
+            throw new Exception("moved into the closed folder");
+        }
+        catch (UnauthorizedAccessException) { Assert(clock.Elapsed.TotalSeconds < 10, $"the error came after {clock.Elapsed.TotalSeconds:F1} s"); }
+        finally
+        {
+            rules.RemoveAccessRule(no);
+            closed.SetAccessControl(rules);
+        }
+        Assert(File.Exists(item.FullPath), "the file is still there");
     }
 
     /// <summary>A login, an expired link or a notice of the provider comes with status 200, as if it were the file.</summary>

@@ -202,10 +202,10 @@ docs/PROJECT_OVERVIEW.md        This file
   crash PDM would load it again.
 - When Windows ends the session, PDM writes the running downloads and the list to the disk first. If the disk is too busy to take
   the partial files within 3 seconds, the last saved progress (at most 30 s old) counts, so PDM does not hold Windows up.
-- How PDM ends (`App.ExitAsync`): running downloads are stopped and saved, then the window closes. PDM asks first only when the
-  user ends it; while that question is open, setup, an update (`PDM.exe --exit`) or signing out of Windows end it all the same. A
-  process without its window could neither be started again nor updated, so whatever hangs, it is over after 12 seconds (setup
-  waits 15, the updater 30), or 60 when the user ended it.
+- How PDM ends (`App.ExitAsync`): running downloads are stopped and saved, the files of removed ones deleted, then the window
+  closes. PDM asks first only when the user ends it; while that question is open, setup, an update (`PDM.exe --exit`) or
+  signing out of Windows end it all the same. A process without its window could neither be started again nor updated, so
+  whatever hangs, it is over after 12 seconds (setup waits 15, the updater 30), or 60 when the user ended it.
 
 ### 4.2 Data on disk (`%LOCALAPPDATA%\PDM`)
 
@@ -496,7 +496,7 @@ PDM can only ask over a connection the extension opened itself, to the host it i
 
 - **Local build:** `powershell -ExecutionPolicy Bypass -File build.ps1`. The output goes to `dist\` (see
   BUILD.md).
-- **Tests:** `tests/PDM.Tests`, a console runner, 111 tests (`--part=1/4` runs every fourth one, `--only=text`
+- **Tests:** `tests/PDM.Tests`, a console runner, 112 tests (`--part=1/4` runs every fourth one, `--only=text`
   those with the text in their name). They cover:
   - file names, bridge validation, Firefox manifests, languages;
   - yt-dlp arguments and format choice, cookies, updater parsing;

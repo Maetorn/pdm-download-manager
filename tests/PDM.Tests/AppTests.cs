@@ -121,7 +121,8 @@ internal static partial class Program
             catch (Exception ex) when (ex is not SkippedException)
             {
                 foreach (var p in AppProcesses()) { p.Kill(); p.WaitForExit(5000); }
-                foreach (var file in Directory.GetFiles(Path.Combine(_work, "app", "saved by PDM"), "*", SearchOption.AllDirectories)) File.Delete(file);
+                foreach (var file in Directory.GetFiles(Path.Combine(_work, "app", "saved by PDM"), "*", SearchOption.AllDirectories))
+                    if (Path.GetFileName(file) != "by click.zip") File.Delete(file); // that one the uninstall has to leave alone
                 Store.SaveDownloads([]);
                 Store.SaveSettings(usual);
                 StartApp("--tray");

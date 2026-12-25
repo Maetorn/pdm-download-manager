@@ -231,7 +231,7 @@ public sealed class HttpDownloader
         var bytes = snap.Sum(s => s.Position - s.Start);
         lock (_flushing)
         {
-            if (_file is not { } file || bytes == _flushedBytes) return snap; // nothing new since the last time
+            if (_file is not { } file || _discarded || bytes == _flushedBytes) return snap; // nothing new since the last time
             void Write()
             {
                 try
@@ -253,6 +253,11 @@ public sealed class HttpDownloader
     /// long the disk takes, and until then a finished download could not get its final name.
     /// </summary>
     private readonly object _flushing = new();
+
+    /// <summary>The unfinished file is about to be deleted: nothing of it has to get to the disk any more (on a busy one that takes seconds).</summary>
+    public void Discard() => _discarded = true;
+
+    private volatile bool _discarded;
 
     /// <summary>Waits before the next attempt; <see cref="IsRetrying"/> tells the UI.</summary>
     private async Task WaitToRetryAsync(TimeSpan delay, CancellationToken ct)
@@ -478,7 +483,7 @@ public sealed class HttpDownloader
         {
             // What a stopped download has must be on the disk before the list says so. (A finished one has been written already;
             // forcing it out a second time only keeps the disk busy.)
-            try { if (_file != null && !_finished) NativeFile.Flush(_file); } catch { }
+            try { if (_file != null && !_finished && !_discarded) NativeFile.Flush(_file); } catch { }
             lock (_flushing)
             {
                 _file?.Dispose();

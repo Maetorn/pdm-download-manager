@@ -754,14 +754,19 @@ public sealed class DownloadManager : IDisposable
         UpdateGentleMode();
     }
 
+    /// <summary>Removed downloads that are still stopping; then their files are deleted. Owner thread.</summary>
+    private readonly List<Task> _leaving = [];
+
     private void TakeOut(DownloadItem item, bool deleteFile)
     {
         if (_running.TryGetValue(item.Id, out var r))
         {
+            r.Http?.Discard();
             r.Cts.Cancel();
             lock (_running) _running.Remove(item.Id);
             var videoTemp = VideoTempToDelete(item); // decided here, on the owner thread; deleted once the job has stopped
-            r.Task?.ContinueWith(_ => { TryDelete(r.PartFile); DeleteDirectory(videoTemp); }, TaskScheduler.Default);
+            _leaving.RemoveAll(t => t.IsCompleted);
+            if (r.Task != null) _leaving.Add(r.Task.ContinueWith(_ => { TryDelete(r.PartFile); DeleteDirectory(videoTemp); }, TaskScheduler.Default));
         }
         else
         {
@@ -1249,7 +1254,7 @@ public sealed class DownloadManager : IDisposable
         List<Running> runs;
         lock (_running) runs = _running.Values.ToList();
         foreach (var r in runs) r.Cts.Cancel();
-        try { await Task.WhenAll(runs.Select(r => r.Task ?? Task.CompletedTask)).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(true); } catch { }
+        try { await Task.WhenAll(runs.Select(r => r.Task ?? Task.CompletedTask).Concat(_leaving)).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(true); } catch { }
         foreach (var r in runs)
         {
             if (r.Http != null) NoteProgress(r, r.Http.SnapshotSegments(), stopped: true);

@@ -112,9 +112,9 @@ public static class FileNames
                 return target;
             }
             catch (IOException ex) when (taken < 100 && File.Exists(target) && !DiskSpace.IsDiskFull(ex)) { taken++; } // just now
-            catch (Exception ex) when (NativeFile.IsInUse(ex) && Stopwatch.GetElapsedTime(began) < TimeSpan.FromMinutes(1))
+            catch (Exception ex) when (Stopwatch.GetElapsedTime(began) < NativeFile.Patience(ex))
             {
-                if (inUse++ == 5) Log.Info($"Another program has {Path.GetFileName(file)} open: waiting for it");
+                if (inUse++ == 5) Log.Info($"{Path.GetFileName(file)} cannot get its name yet, PDM tries again: {ex.Message}");
                 Thread.Sleep(200);
             }
         }

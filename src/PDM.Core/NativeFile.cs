@@ -34,9 +34,14 @@ internal static class NativeFile
         else RandomAccess.FlushToDisk(handle);
     }
 
-    /// <summary>Another program has the file open, or is just about to delete it.</summary>
-    public static bool IsInUse(Exception ex) => // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, ERROR_ACCESS_DENIED
-        OperatingSystem.IsWindows() && ex is IOException or UnauthorizedAccessException && (ex.HResult & 0xFFFF) is 0x20 or 0x21 or 5;
+    /// <summary>How long it is worth waiting for a file: a minute when another program has it open, a moment when Windows says no (it may just
+    /// be on its way to be deleted, but most of the time PDM is not allowed to write there), not at all after other errors.</summary>
+    public static TimeSpan Patience(Exception ex) => TimeSpan.FromSeconds(!OperatingSystem.IsWindows() ? 0 : (ex, ex.HResult & 0xFFFF) switch
+    {
+        (IOException, 0x20 or 0x21) => 60, // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+        (UnauthorizedAccessException, _) => 2,
+        _ => 0,
+    });
 
     public static bool IsDiskFull(Exception ex) =>
         ex is IOException io && ((io.HResult & 0xFFFF) is 0x70 or 0x27); // ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL
