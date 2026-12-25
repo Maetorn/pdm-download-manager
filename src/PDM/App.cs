@@ -64,7 +64,11 @@ internal sealed class PdmApp : Application
             Log.Error("UI error", ex.Exception);
             ex.Handled = true;
         };
-        AppDomain.CurrentDomain.UnhandledException += (_, ex) => Log.Error("Fatal", ex.ExceptionObject as Exception);
+        AppDomain.CurrentDomain.UnhandledException += (_, ex) =>
+        {
+            Log.Error("Fatal", ex.ExceptionObject as Exception);
+            Log.Flush(); // this is the end
+        };
         TaskScheduler.UnobservedTaskException += (_, ex) => { Log.Error("Unobserved task", ex.Exception); ex.SetObserved(); };
 
         try { File.Delete(ClosedByUserFlag); } catch { } // started: the bridge may reach PDM again
@@ -810,15 +814,22 @@ internal sealed class PdmApp : Application
 
     public async Task ExitAsync(bool ask, bool? byUser = null)
     {
-        if (_exiting) return;
+        if (_exiting || ask && _asking) return;
         var active = Manager.ActiveCount;
-        if (ask && active > 0 && !Ui.Confirm(PdmWindow.VisibleOwner(), Loc.F("ExitWhileActive", active), "PDM")) return;
+        if (ask && active > 0)
+        {
+            _asking = true;
+            try { if (!Ui.Confirm(PdmWindow.VisibleOwner(), Loc.F("ExitWhileActive", active), "PDM")) return; }
+            finally { _asking = false; }
+            if (_exiting) return; // an update or the setup has ended PDM while the question was open
+        }
         if (byUser ?? ask)
         {
             try { Directory.CreateDirectory(AppPaths.HostDir); File.WriteAllText(ClosedByUserFlag, DateTime.Now.ToString("o")); } catch { }
         }
         _exiting = true;
         Log.Info("Exiting");
+        EndForSure(TimeSpan.FromSeconds(ask ? 60 : 12)); // setup waits 15 seconds, the updater 30
         _scheduleTimer?.Stop();
         SetClipboardMonitor(false);
         try { await Manager.ShutdownAsync(); } catch (Exception ex) { Log.Error("Shutdown", ex); }
@@ -829,10 +840,29 @@ internal sealed class PdmApp : Application
         Shutdown();
     }
 
+    private bool _asking;
+
+    /// <summary>
+    /// A PDM that is still there without its window could neither be started again nor updated. Normally it has long saved
+    /// everything and ended when this time is up.
+    /// </summary>
+    private static void EndForSure(TimeSpan limit) => new Thread(() =>
+    {
+        Thread.Sleep(limit);
+        Log.Error("Still running after the exit");
+        Log.Flush();
+        Process.GetCurrentProcess().Kill();
+    }) { IsBackground = true }.Start();
+
     protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
     {
         // Windows is logging off: save progress so downloads resume next time.
         try { Manager.SaveNow(); } catch { }
+        Log.Info("Windows is ending the session");
+        Log.Flush();
+        // WPF closes PDM now: no question about running downloads in the way of Windows.
+        _exiting = true;
+        if (Main is { } main) main.AllowClose = true;
         base.OnSessionEnding(e);
     }
 }

@@ -33,6 +33,18 @@ public sealed class DownloadManager : IDisposable
         public bool StartAgain, FromZero;
         /// <summary>This download's own limit (the global one applies as well).</summary>
         public readonly SpeedLimiter Limiter = new();
+        /// <summary>When this run began, when the server's answer was there and when the last byte was (0: not known), for the log.</summary>
+        public readonly long Began = Stopwatch.GetTimestamp();
+        public long Answered, Loaded;
+
+        /// <summary>Where the time went, as text for the log.</summary>
+        public string Times()
+        {
+            var now = Stopwatch.GetTimestamp();
+            static double Seconds(long from, long to) => Stopwatch.GetElapsedTime(from, to).TotalSeconds;
+            return Answered == 0 || Loaded == 0 ? FormattableString.Invariant($"in {Seconds(Began, now):F2} s")
+                : FormattableString.Invariant($"in {Seconds(Began, now):F2} s: answer after {Seconds(Began, Answered):F2} s, loading {Seconds(Answered, Loaded):F2} s, renaming and virus scan {Seconds(Loaded, now):F2} s");
+        }
     }
 
     private readonly SynchronizationContext? _ctx;
@@ -882,24 +894,28 @@ public sealed class DownloadManager : IDisposable
         var dl = new HttpDownloader(job, MakeOptions(item), run.Limiter, GlobalLimiter);
         run.Http = dl;
         dl.Status = s => Post(() => item.StatusDetail = s); // "changed"; waiting for a retry is read in Tick
-        dl.Probed = (info, fromZero) => Post(() =>
+        dl.Probed = (info, fromZero) =>
         {
-            // In one step with the data of the new file: the list can be saved at any moment, and after a crash old progress
-            // with new data would make a file that looks complete and is not.
-            if (fromZero)
+            run.Answered = Stopwatch.GetTimestamp();
+            Post(() =>
             {
-                item.Segments = new();
-                item.DownloadedBytes = 0;
-            }
-            item.TotalBytes = info.TotalBytes;
-            item.SupportsResume = info.SupportsRanges && info.StatusCode == 206;
-            item.ContentType = info.ContentType ?? item.ContentType;
-            item.ETag = info.ETag;
-            item.LastModified = info.LastModified;
-            item.FinalUrl = info.FinalUrl.AbsoluteUri;
-            item.Status = DownloadStatus.Downloading;
-            MarkDirty();
-        });
+                // In one step with the data of the new file: the list can be saved at any moment, and after a crash old
+                // progress with new data would make a file that looks complete and is not.
+                if (fromZero)
+                {
+                    item.Segments = new();
+                    item.DownloadedBytes = 0;
+                }
+                item.TotalBytes = info.TotalBytes;
+                item.SupportsResume = info.SupportsRanges && info.StatusCode == 206;
+                item.ContentType = info.ContentType ?? item.ContentType;
+                item.ETag = info.ETag;
+                item.LastModified = info.LastModified;
+                item.FinalUrl = info.FinalUrl.AbsoluteUri;
+                item.Status = DownloadStatus.Downloading;
+                MarkDirty();
+            });
+        };
         dl.ResolveTempPath = info =>
         {
             // From zero: settle on the final name (server name if we only had a guess) and make it unique.
@@ -951,6 +967,7 @@ public sealed class DownloadManager : IDisposable
             outcome = DownloadOutcome.Fail(DownloadErrorKind.Unknown, 0, ex.Message);
         }
 
+        run.Loaded = Stopwatch.GetTimestamp();
         var segments = dl.SnapshotSegments();
         ScanResult? scan = null;
         string? finalPath = null;
@@ -1064,7 +1081,7 @@ public sealed class DownloadManager : IDisposable
             {
                 item.Status = DownloadStatus.Completed;
                 item.InQueue = false;
-                Log.Info($"Completed {item.FileName}");
+                Log.Info($"Completed {item.FileName} {run.Times()}");
                 History.Record(item);
                 Completed?.Invoke(item);
             }

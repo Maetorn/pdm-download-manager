@@ -153,6 +153,8 @@ internal static partial class Program
         var (busy, longest) = list.Load();
         Note($"hand-over {handOver.TotalMilliseconds:F0} ms, comparing with the list {compare.TotalMilliseconds:F0} ms, \"Download\" {download.TotalMilliseconds:F0} ms; " +
              $"then {run.Elapsed.TotalSeconds:F1} s for {links} files: the window's thread was busy for {busy.TotalMilliseconds:F0} ms, at most {longest.TotalMilliseconds:F0} ms at a time");
+        Log.Flush();
+        Note(Steps("part"));
         Eq(atOnce, most, "at the same time in the list");
         Assert(_srv.MaxConcurrent <= atOnce + 2, $"at the same time on the server: {_srv.MaxConcurrent}"); // it may still be busy with the end of one when the next begins
         Assert(handOver.TotalMilliseconds < 1000 && compare.TotalMilliseconds < 500 && download.TotalMilliseconds < 1000, "quick enough for a window");

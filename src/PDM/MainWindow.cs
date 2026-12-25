@@ -464,7 +464,7 @@ internal sealed partial class MainWindow : PdmWindow
         var limit = _app.Settings.SpeedLimitKBps > 0 ? Loc.F("StatusBarLimit", Ui.Size(_app.Settings.SpeedLimitKBps * 1024L)) : Loc.T("NoLimit");
         _browserOk ??= Core.Ipc.NativeHostRegistration.IsRegistered(); // registry + file check: once, not every second
         _statusRight.Text = limit + "   ·   " + (_browserOk == true ? Loc.T("BrowserOk") : Loc.T("BrowserMissing"));
-        Title = _m.ActiveCount > 0 ? $"{speed} — {Loc.T("AppTitle")}" : Loc.T("AppTitle");
+        Title = _m.ActiveCount > 0 && speed.Length > 0 ? $"{speed} — {Loc.T("AppTitle")}" : Loc.T("AppTitle");
     }
 
     private bool? _browserOk;
@@ -870,7 +870,9 @@ internal sealed partial class MainWindow : PdmWindow
         }
         else
         {
-            _ = _app.ExitAsync(ask: true);
+            // Not from in here: while the question about running downloads is open, this window would count as closing, and
+            // an update or the setup could not end PDM.
+            Dispatcher.BeginInvoke(() => _ = _app.ExitAsync(ask: true));
         }
     }
 }

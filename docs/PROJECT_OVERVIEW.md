@@ -68,7 +68,7 @@ src/PDM.Core/                   Engine and everything without UI (also used by t
   GentleMode.cs                 Low CPU, memory and disk priority while PDM works (without Windows' memory cap)
   History.cs                    Finished downloads + per-day totals (history.json), debounced saves
   ListTransfer.cs               Export/import of the list (.txt links / .json)
-  Log.cs                        File logger with secret scrubbing, 7-day retention
+  Log.cs                        File logger with secret scrubbing, 7-day retention; writes in the background
   NativeFile.cs                 Preallocated file handles for segmented writes
   PdmJson.cs                    System.Text.Json source-generation context
   RecycleBin.cs                 Delete to Recycle Bin
@@ -81,6 +81,7 @@ src/PDM.Core/                   Engine and everything without UI (also used by t
     DownloadManager.cs          The download list, queues, scheduling of jobs, retries, history, events
     HttpDownloader.cs           One URL: probe, up to 16 range connections, dynamic segment splitting, resume
     NetConfig.cs                Proxy (system/none/custom HTTP or SOCKS) and per-site logins (Basic/Digest)
+    Connector.cs                A server's addresses (IPv6, IPv4) side by side, the first to answer is used
     SpeedLimiter.cs             Token bucket (global and per download)
   Ipc/
     BridgeProtocol.cs           Parsing/validation of messages from the native host (untrusted input)
@@ -211,7 +212,9 @@ a backup) is tried again, for about two seconds when writing and one when readin
 ### 4.3 Download engine (`HttpDownloader`)
 
 1. **Probe:** a range request learns the size, range support, ETag/Last-Modified, final URL after redirects and
-   the file name (Content-Disposition, RFC 5987 `filename*`).
+   the file name (Content-Disposition, RFC 5987 `filename*`). Connecting works as in browsers (`Connector`, "Happy Eyeballs"):
+   when one address of a server does not answer within 250 ms the next one is tried beside it, IPv6 and IPv4 in turn. .NET by
+   itself tries them one after the other, so a network with a broken IPv6 would make sites look dead that work in the browser.
 2. **Download:**
    - The file is preallocated under a name that belongs to this download alone: the final name, the start of the download's
      id, a random part and `.pdmdl` (`DownloadItem.PartFile`). Downloads of the same name do not touch each other's
@@ -478,7 +481,7 @@ PDM can only ask over a connection the extension opened itself, to the host it i
 
 - **Local build:** `powershell -ExecutionPolicy Bypass -File build.ps1`. The output goes to `dist\` (see
   BUILD.md).
-- **Tests:** `tests/PDM.Tests`, a console runner, 104 tests (`--part=1/4` runs every fourth one, `--only=text`
+- **Tests:** `tests/PDM.Tests`, a console runner, 107 tests (`--part=1/4` runs every fourth one, `--only=text`
   those with the text in their name). They cover:
   - file names, bridge validation, Firefox manifests, languages;
   - yt-dlp arguments and format choice, cookies, updater parsing;
@@ -493,9 +496,9 @@ PDM can only ask over a connection the extension opened itself, to the host it i
   - On Linux 3 Windows-only tests fail and 9 are skipped; everything else runs.
 - **Tests with a real browser** (`--browser=<path of the browser>`): 13 tests of the extension in it, with PDM's engine at the
   other end. They run with Edge on every change of a work branch (`browser.yml`) and on Linux with any Chromium. With `--app=<PDM-Setup.exe>`
-  16 more operate the finished program from outside, through Windows' interface for screen readers: setup, hand-over, window,
+  17 more operate the finished program from outside, through Windows' interface for screen readers: setup, hand-over, window,
   download through the browser, cancelling twice, a list that cannot be written, 500 links at once, 8 GB at full speed,
-  starting and closing PDM, setup again, uninstall with and without the settings. With `--published=<PDM-Setup.exe>` 2 more take the newest release to this version, during a download, and this
+  starting and closing PDM, setup or Windows ending it while it asks a question, setup again, uninstall with and without the settings. With `--published=<PDM-Setup.exe>` 2 more take the newest release to this version, during a download, and this
   version to that release. These only start where PDM has never been used.
 - **UI tour:** `ui-tour.yml` builds with `-p:UiTour=true` and runs `PDM.exe --ui-tour <dir> <lang> <theme>` for
   5 languages × light/dark. It produces 330 screenshots and a report of text that is cut, clipped by a parent or
@@ -513,6 +516,8 @@ PDM can only ask over a connection the extension opened itself, to the host it i
   minimized, and the browser-bridge status is cached.
 - Hundreds of links at once with thousands of entries in the list: one pass through the list for all of them, one save, one
   notification for everything that ends within ten seconds (measured with 500 links and 10,000 entries, see TEST_RESULTS.md).
+- The log is written in the background: a virus scanner or a busy disk holds up no window. Each finished download is logged with
+  the time until the server answered, the time for loading, and the time for renaming and the virus scan.
 - When idle in the tray the app runs a GC and trims its working set. GC is non-concurrent and workstation.
 - Disk writes are batched (≤1 MB / 250 ms). Buffers come from `ArrayPool`.
 - While it downloads, unpacks or converts, PDM lowers its CPU, memory and disk priority (`GentleMode`). Windows' own background mode is not

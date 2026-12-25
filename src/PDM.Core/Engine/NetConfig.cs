@@ -25,8 +25,8 @@ public sealed class SiteLogin
 }
 
 /// <summary>
-/// Proxy and site logins for every connection PDM makes (downloads, probes, the site grabber, tool and app updates)
-/// and the proxy for yt-dlp. Set from settings with <see cref="Configure"/>; read when a connection is made.
+/// Proxy, site logins and the way of connecting (<see cref="Connector"/>) for every connection PDM makes (downloads, probes,
+/// the site grabber, tool and app updates) and the proxy for yt-dlp. Set from settings with <see cref="Configure"/>; read when a connection is made.
 /// </summary>
 public static class NetConfig
 {
@@ -63,10 +63,11 @@ public static class NetConfig
         return new Uri($"{uri.Scheme}://{uri.Authority}");
     }
 
-    /// <summary>Applies the proxy and site logins to a new handler.</summary>
+    /// <summary>Applies the proxy, the site logins and <see cref="Connector"/> to a new handler.</summary>
     public static void Apply(SocketsHttpHandler handler, bool siteLogins = true)
     {
         var s = _current;
+        handler.ConnectCallback = Connector.ConnectAsync;
         switch (s.Mode)
         {
             case ProxyMode.None:

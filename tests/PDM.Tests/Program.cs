@@ -83,6 +83,7 @@ internal static partial class Program
         Run("History: totals per day, survives reload, clear", TestHistory);
         await RunAsync("List: written in the background, the caller does not wait for the disk, the newest state wins; file in use → tries again, then says no", TestListSaver);
         Run("Export/import: .json round trip, links found in text, only http(s), no duplicates", TestListTransfer);
+        await RunAsync("Log: written in the background, in order, without secrets; the caller never waits for the file", TestLog);
         Run("Proxy: address parsing (host:port, http, socks5; bad ones refused)", TestProxyParse);
         Run("Grabber: links from HTML (relative, <base>, entities, no javascript:/#)", TestExtractLinks);
         Run("Convert: FFmpeg stream info and codec choice (copy what fits, H.264/AAC otherwise)", TestConvertPlan);
@@ -134,6 +135,8 @@ internal static partial class Program
         await RunAsync("yt-dlp cookies: YouTube without cookies first; login sites with them; the other choice on failure", TestYtDlpCookieChoice);
         await RunAsync("Video: no useless second run, HLS pieces in parallel, the stream the browser found when a page fails", TestVideoRecovery);
         await RunAsync("Engine: a server that serves only two connections → fewer are used; one that never answers → network error", TestFewConnectionsAllowed);
+        await RunAsync("Connecting: several addresses of a server are tried side by side, the first that answers is used", TestConnector);
+        await RunAsync("Connecting: a dead IPv6 address (localhost) costs a quarter of a second once, then nothing", TestConnectLocalhost);
         await RunAsync("Browser route: requests and answers arrive unchanged, flow control, cancel, browser closed", TestRelaySession);
         await RunAsync("Browser route: garbage or too much data from the browser's side", TestRelayGarbage);
         await RunAsync("Browser route: which browser a job may use; those not needed are let go", TestRelayHub);
@@ -222,6 +225,7 @@ internal static partial class Program
         _fail++;
         Report.Add($"FAIL  {name}\n      {ex.GetType().Name}: {ex.Message}");
         // What PDM itself wrote down shortly before usually explains it.
+        Log.Flush();
         try { foreach (var line in Directory.GetFiles(AppPaths.LogDir, "*.log").SelectMany(File.ReadLines).TakeLast(6)) Report.Add("      log: " + line); } catch (IOException) { }
         Console.Write('F');
     }

@@ -56,9 +56,10 @@ internal static partial class Program
             await RunAsync("PDM.exe: a site PDM reaches → its own connection", TestAppOwnConnection);
             await RunAsync("PDM.exe: link cancelled twice → the browser downloads it itself the third time", TestAppCancelledTwice);
             await RunAsync("PDM.exe: idle in the tray", TestAppIdle);
-            await RunAsync("PDM.exe: the list cannot be written → the browser downloads the file itself, nothing stays in PDM; works again → PDM takes it", TestAppListNotWritten);
-            await RunAsync("PDM.exe: 500 links at once with 10,000 records → never more at once than allowed, the window goes on answering", TestAppManyLinks);
-            await RunAsync("PDM.exe: big files at full speed, one after another → memory stays, the window goes on answering, SHA-256", TestAppFullSpeed);
+            await RunAsync("PDM.exe: the list cannot be written → the browser downloads the file itself, nothing stays in PDM; works again → PDM takes it", Contained(TestAppListNotWritten));
+            await RunAsync("PDM.exe: 500 links at once with 10,000 records → never more at once than allowed, the window goes on answering", Contained(TestAppManyLinks));
+            await RunAsync("PDM.exe: big files at full speed, one after another → memory stays, the window goes on answering, SHA-256", Contained(TestAppFullSpeed));
+            await RunAsync("PDM.exe: setup or Windows ends it while it asks about a running download → it ends, and goes on with the download next time", Contained(TestAppEndedWhileAsking));
             await RunAsync("PDM.exe: not running → a click in the browser starts it", TestAppStartedByBrowser);
             await RunAsync("PDM.exe: closed by the user → stays closed, the browser downloads the file itself", TestAppClosedByUser);
             await RunAsync("PDM-Setup.exe again, while PDM runs: offers what is set now, replaces PDM", TestAppSetupAgain);
@@ -106,6 +107,34 @@ internal static partial class Program
     {
         StartApp("--exit"); // like the updater: not the user's wish
         Assert(await Until(() => AppProcesses().Length == 0, 20), "closed");
+    }
+
+    /// <summary>When such a test fails, the next ones do not begin with what it left behind: a full list, running downloads, open questions.</summary>
+    private static Func<Task> Contained(Func<Task> test)
+    {
+        var usual = Store.LoadSettings();
+        return async () =>
+        {
+            try { await test(); }
+            catch (Exception ex) when (ex is not SkippedException)
+            {
+                foreach (var p in AppProcesses()) { p.Kill(); p.WaitForExit(5000); }
+                Store.SaveDownloads([]);
+                Store.SaveSettings(usual);
+                StartApp("--tray");
+                await AnswersAsync();
+                throw;
+            }
+        };
+    }
+
+    /// <summary>PDM's main window, shown if it was not.</summary>
+    private static async Task<IntPtr> ShowMainAsync()
+    {
+        StartApp();
+        IntPtr main = default;
+        Assert(await Until(() => (main = FindWindowW(null, MainTitle)) != default, 60), "main window");
+        return main;
     }
 
     /// <summary>PDM answers on its pipe.</summary>
@@ -517,9 +546,7 @@ internal static partial class Program
         await StopAppAsync();
         Store.SaveDownloads(OldRecords(records));
         var clock = Stopwatch.StartNew();
-        StartApp();
-        IntPtr main = default;
-        Assert(await Until(() => (main = FindWindowW(null, MainTitle)) != default, 60), "main window");
+        var main = await ShowMainAsync();
         await AnswersAsync();
         Note($"started with {records:N0} records in {clock.Elapsed.TotalSeconds:F1} s");
         var folder = Path.Combine(_work, "app", "saved by PDM", "Programs");
@@ -529,9 +556,14 @@ internal static partial class Program
         await DownloadAllAsync(links, $"/file/${{{size} + i}}/part${{i}}.bin");
         Note($"{links} links handed over and \"Download\" pressed after {clock.Elapsed.TotalSeconds:F1} s; the window reacted within {watch.Longest():F0} ms");
         clock.Restart();
+        var busy = ThreadTime(main);
         string[] Files() => Directory.Exists(folder) ? Directory.GetFiles(folder, "part*.bin") : [];
-        Assert(await Until(() => Files().Length == links, 120), $"all there: {Files().Length}");
-        Note($"the {links} files were there {clock.Elapsed.TotalSeconds:F1} s later, at most {_srv.MaxConcurrent} at the same time; the window reacted within {watch.Longest():F0} ms");
+        var all = await Until(() => Files().Length == links, 120);
+        busy = ThreadTime(main) - busy;
+        Note($"{Files().Length} of the {links} files were there {clock.Elapsed.TotalSeconds:F1} s later, at most {_srv.MaxConcurrent} at the same time; " +
+             $"the window reacted within {watch.Longest():F0} ms, its thread worked for {busy.TotalSeconds:F1} s");
+        Note(Steps("part"));
+        Assert(all, "not all there");
         // (Three; the server may still be busy with the end of one when PDM begins the next.)
         Assert(_srv.MaxConcurrent <= 5, $"at the same time on the server: {_srv.MaxConcurrent}");
         for (var i = 0; i < links; i += 50) Eq(TestServer.ExpectedSha(size + i), Sha(Path.Combine(folder, $"part{i}.bin")), "sha256");
@@ -548,16 +580,15 @@ internal static partial class Program
         const long size = 1_000_000_000;
         const int files = 8;
         if (new DriveInfo(Path.GetPathRoot(_work)!).AvailableFreeSpace < 1.5 * files * size) throw new SkippedException("not enough free space");
+        var main = await ShowMainAsync();
         using var pdm = AppProcesses().Single();
-        var main = FindWindowW(null, MainTitle);
-        Assert(main != default, "main window");
         var folder = Path.Combine(_work, "app", "saved by PDM", "Programs");
         await DownloadAllAsync(files, $"/file/{size}/big${{i}}.bin");
         using var watch = new WindowWatch(main);
         var clock = Stopwatch.StartNew();
         var cpu = pdm.TotalProcessorTime;
         List<(double Memory, int Handles)> seen = [];
-        while (Directory.GetFiles(folder, "big*.bin").Length < files && clock.Elapsed.TotalSeconds < 240)
+        while (Directory.GetFiles(folder, "big*.bin").Length < files && clock.Elapsed.TotalSeconds < 140)
         {
             await Task.Delay(250);
             pdm.Refresh();
@@ -571,6 +602,7 @@ internal static partial class Program
         Note($"{files} files of 1 GB in {seconds:F0} s ({files * size / 1e6 / seconds:F0} MB/s): {cpu.TotalSeconds / seconds / Environment.ProcessorCount:P0} of the PC's CPU time, " +
              $"PDM's own memory at most {Most(0):F0} MB in the first third, {Most(1):F0} and {Most(2):F0} MB in the others; {seen[0].Handles} to {seen.Max(s => s.Handles)} handles, " +
              $"{seen[^1].Handles} at the end; the window reacted within {longest:F0} ms");
+        Note(Steps("big"));
         Assert(Most(2) < Most(0) + 60, "memory grows");
         foreach (var i in new[] { 0, files - 1 }) Eq(TestServer.ExpectedSha(size), Sha(Path.Combine(folder, $"big{i}.bin")), "sha256");
         foreach (var file in Directory.GetFiles(folder, "big*.bin")) File.Delete(file);
@@ -601,11 +633,77 @@ internal static partial class Program
         await PressAsync(DoneWindow, "Close");
     }
 
+    private static async Task TestAppEndedWhileAsking()
+    {
+        const int size = 6_000_000;
+        var usual = Store.LoadSettings();
+        var slow = Store.LoadSettings();
+        slow.SpeedLimitKBps = 300; // takes 20 seconds
+        await StopAppAsync();
+        Store.SaveSettings(slow);
+
+        async Task<(IntPtr Main, string Url)> BeginAsync(string name)
+        {
+            var main = await ShowMainAsync();
+            await AnswersAsync();
+            var url = $"{_srv.BaseLocalhost}/file/{size}/{name}";
+            _srv.ResetCounters();
+            StartApp(url);
+            await PressAsync("New Download", "Download", "MB");
+            Assert(await Until(() => _srv.BytesServed > 1_000_000, 20), "the download runs");
+            await Task.Delay(5000);
+            return (main, url);
+        }
+        static bool Asking() => FindWindowExW(default, default, "#32770", "PDM") != default;
+        var logged = LogText().Length;
+        async Task EndedAsync(Stopwatch since, string by)
+        {
+            Assert(await Until(() => AppProcesses().Length == 0, 20), $"ended by {by}");
+            Note($"ended by {by} after {since.Elapsed.TotalSeconds:F1} s");
+            var log = LogText()[logged..];
+            Assert(!log.Contains("[ERROR]") && !log.Contains("Still running"), "problems at the end: " + log);
+        }
+        async Task GoesOnAsync(string url)
+        {
+            var sent = _srv.BytesServed;
+            StartApp("--tray");
+            var item = await DownloadedAsync(url);
+            Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256");
+            Assert(_srv.BytesServed - sent < size - 1_000_000, $"it began again: {_srv.BytesServed - sent:N0} bytes");
+        }
+
+        // The question itself: "No" and nothing happens; while it is open, setup or an update wants PDM to end.
+        var (window, address) = await BeginAsync("asks.zip");
+        PostMessageW(window, 0x10 /* WM_CLOSE */, 0, 0);
+        await AnswerAsync("PDM", "No", "1 downloads are running");
+        PostMessageW(window, 0x10, 0, 0);
+        Assert(await Until(Asking, 10), "PDM asks again");
+        var clock = Stopwatch.StartNew();
+        StartApp("--exit");
+        await EndedAsync(clock, "setup");
+        await GoesOnAsync(address);
+
+        // The user signs out or shuts the PC down: PDM does not get in the way with its question.
+        address = (await BeginAsync("signs%20out.zip")).Url;
+        using (var pdm = AppProcesses().Single())
+        {
+            clock.Restart();
+            foreach (var each in WindowsOf(pdm.Id)) SendMessageTimeoutW(each, 0x11 /* WM_QUERYENDSESSION */, 0, unchecked((nint)0x80000000) /* sign out */, 2, 5000, out _);
+            foreach (var each in WindowsOf(pdm.Id)) SendMessageTimeoutW(each, 0x16 /* WM_ENDSESSION */, 1, unchecked((nint)0x80000000), 2, 5000, out _);
+        }
+        Assert(!Asking(), "PDM asks");
+        await EndedAsync(clock, "Windows");
+        await GoesOnAsync(address);
+
+        await StopAppAsync();
+        Store.SaveSettings(usual);
+        StartApp("--tray");
+        await AnswersAsync();
+    }
+
     private static async Task TestAppClosedByUser()
     {
-        StartApp(); // PDM is running: shows its window
-        IntPtr main = default;
-        Assert(await Until(() => (main = FindWindowW(null, MainTitle)) != default, 20), "main window");
+        var main = await ShowMainAsync();
         PostMessageW(main, 0x10 /* WM_CLOSE */, 0, 0);
         Assert(await Until(() => AppProcesses().Length == 0, 20), "closed");
         var page = await _browser.OpenAsync($"{_srv.BaseLocalhost}/site/index.html");
@@ -712,12 +810,47 @@ internal static partial class Program
         await ExtensionReloadsAsync();
     }
 
-    /// <summary>PDM has written this down.</summary>
-    private static bool Logged(string text) => Directory.GetFiles(AppPaths.LogDir, "*.log").Any(file =>
+    /// <summary>What PDM has written down.</summary>
+    private static string LogText() => string.Concat(Directory.GetFiles(AppPaths.LogDir, "*.log").Order().Select(file =>
     {
         using var reader = new StreamReader(new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
-        return reader.ReadToEnd().Contains(text);
-    });
+        return reader.ReadToEnd();
+    }));
+
+    private static bool Logged(string text) => LogText().Contains(text);
+
+    /// <summary>Where the time went, from PDM's log: the usual (median) and the longest time of each step for the files whose name begins like this.</summary>
+    private static string Steps(string name)
+    {
+        var lines = Regex.Matches(LogText(), $@"Completed {name}\S* in ([\d.]+) s: answer after ([\d.]+) s, loading ([\d.]+) s, renaming and virus scan ([\d.]+) s");
+        if (lines.Count == 0) return "(no times in the log)";
+        string Step(int group)
+        {
+            var times = lines.Select(l => double.Parse(l.Groups[group].Value, System.Globalization.CultureInfo.InvariantCulture)).Order().ToList();
+            return $"{times[times.Count / 2]:F2} s (at most {times[^1]:F2} s)";
+        }
+        return $"a file took {Step(1)}: answer after {Step(2)}, loading {Step(3)}, renaming and virus scan {Step(4)}";
+    }
+
+    /// <summary>How long the thread that shows this window has worked so far.</summary>
+    private static TimeSpan ThreadTime(IntPtr window)
+    {
+        var id = GetWindowThreadProcessId(window, out var process);
+        using var pdm = Process.GetProcessById(process);
+        return pdm.Threads.Cast<ProcessThread>().First(t => t.Id == id).TotalProcessorTime;
+    }
+
+    /// <summary>All windows of a program that stand on their own, also hidden ones.</summary>
+    private static List<IntPtr> WindowsOf(int process)
+    {
+        List<IntPtr> found = [];
+        EnumWindows((window, _) =>
+        {
+            if (GetWindowThreadProcessId(window, out var its) != 0 && its == process) found.Add(window);
+            return true;
+        }, 0);
+        return found;
+    }
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern IntPtr FindWindowW(string? className, string title);
@@ -736,4 +869,15 @@ internal static partial class Program
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern nint SendMessageTimeoutW(IntPtr window, uint message, nint wParam, [Out] char[] lParam, uint flags, uint timeout, out nint result);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern nint SendMessageTimeoutW(IntPtr window, uint message, nint wParam, nint lParam, uint flags, uint timeout, out nint result);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern int GetWindowThreadProcessId(IntPtr window, out int process);
+
+    private delegate bool WindowSeen(IntPtr window, nint state);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool EnumWindows(WindowSeen seen, nint state);
 }
