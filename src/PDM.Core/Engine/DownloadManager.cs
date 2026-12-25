@@ -278,9 +278,12 @@ public sealed class DownloadManager : IDisposable
 
     /// <summary>How far a running download is. Nothing to note while it still connects (what was saved before counts), nor when it
     /// has just started over in a new file which the list does not know yet.</summary>
-    private static void NoteProgress(Running run, List<SegmentState> segments)
+    /// <param name="stopped">It loads no more: the number in the list, up to a second old, is brought up to date, too.</param>
+    private static void NoteProgress(Running run, List<SegmentState> segments, bool stopped = false)
     {
-        if (segments.Count > 0 && run.PartFile == run.Item.PartFile) run.Item.Segments = segments;
+        if (segments.Count == 0 || run.PartFile != run.Item.PartFile) return;
+        run.Item.Segments = segments;
+        if (stopped) run.Item.DownloadedBytes = segments.Sum(s => s.Position - s.Start);
     }
 
     /// <summary>
@@ -1061,7 +1064,7 @@ public sealed class DownloadManager : IDisposable
         run.Cts.Dispose();
         if (!Items.Contains(item)) { Pump(); return; } // removed meanwhile
 
-        if (segments != null) NoteProgress(run, segments);
+        if (segments != null) NoteProgress(run, segments, stopped: true);
         NoteRoute(run);
         if (_shuttingDown && outcome.Cancelled)
         {
@@ -1249,7 +1252,7 @@ public sealed class DownloadManager : IDisposable
         try { await Task.WhenAll(runs.Select(r => r.Task ?? Task.CompletedTask)).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(true); } catch { }
         foreach (var r in runs)
         {
-            if (r.Http != null) NoteProgress(r, r.Http.SnapshotSegments());
+            if (r.Http != null) NoteProgress(r, r.Http.SnapshotSegments(), stopped: true);
             if (r.Item.IsActive) r.Item.Status = DownloadStatus.Queued;
         }
         await SaveAtOnce().ConfigureAwait(true);

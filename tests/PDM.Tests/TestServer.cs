@@ -59,6 +59,8 @@ public sealed class TestServer : IDisposable
     /// <summary>Most response bodies that were being sent at the same time since the last reset.</summary>
     public int MaxConcurrent => Volatile.Read(ref _maxConcurrent);
     public ConcurrentQueue<string> CookieLog { get; } = new();
+    /// <summary>The parts of files asked for since the last reset; not the single byte with which a download that goes on asks whether the file is still the same.</summary>
+    public ConcurrentQueue<(long From, long To)> Ranges { get; } = new();
     public int Requests;
     public int ProxyRequests;
     public bool RequireProxyLogin { get; set; }
@@ -92,6 +94,7 @@ public sealed class TestServer : IDisposable
         ProxyRequests = 0;
         AuthLog.Clear();
         CookieLog.Clear();
+        Ranges.Clear();
     }
 
     public static byte ByteAt(long i, int seed) => (byte)((i * 2654435761L >> 13) ^ (i >> 7) ^ seed);
@@ -324,6 +327,7 @@ public sealed class TestServer : IDisposable
             }
             partial = true;
         }
+        if (to > from) Ranges.Enqueue((from, to));
 
         var sb = new StringBuilder();
         sb.Append(partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n");

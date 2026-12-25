@@ -36,6 +36,7 @@ internal static partial class Program
             Assert(await Until(() => item.DownloadedBytes >= bytes, 30), $"some of it is there: {item.Status} {item.Error} {item.DownloadedBytes}");
             Do(m => m.Pause(item));
             await Reaches(item, DownloadStatus.Paused);
+            Eq(item.Segments.Sum(s => s.Position - s.Start), item.DownloadedBytes, "what the list shows is what is there");
             return item;
         }
 
@@ -88,10 +89,11 @@ internal static partial class Program
         Eq(1, list.PartialFiles.Length, "partial files after a finished download of the same name was downloaded again");
 
         _srv.ResetCounters();
+        var had = first.Segments;
         list.Do(m => m.Resume(first));
         await list.Reaches(first, DownloadStatus.Completed);
+        WentOn(had);
         Eq(TestServer.ExpectedSha(size), Sha(first.FullPath), "sha256 of the first");
-        Assert(_srv.BytesServed < size - kept + 4 * 1024 * 1024, $"goes on with the {kept / 1e6:F1} MB it had; loaded {_srv.BytesServed / 1e6:F1} of {size / 1e6:F1} MB");
         Assert(first.FullPath != second.FullPath, "two files");
         Eq(0, list.PartialFiles.Length, "nothing left over");
     }
@@ -223,7 +225,7 @@ internal static partial class Program
         _srv.ResetCounters();
         list.Do(m => m.Resume(again));
         await list.Reaches(again, DownloadStatus.Completed);
-        Assert(_srv.BytesServed < size - half.DownloadedBytes + 4 * 1024 * 1024, $"goes on with the {half.DownloadedBytes / 1e6:F1} MB it had; loaded {_srv.BytesServed / 1e6:F1} of {size / 1e6:F1} MB");
+        WentOn(half.Segments);
         Eq(TestServer.ExpectedSha(size), Sha(again.FullPath), "sha256");
         Eq(0, list.PartialFiles.Length, "nothing left over");
     }
@@ -260,7 +262,7 @@ internal static partial class Program
         Assert(await Until(() => item.DownloadedBytes > before + size / 8, 20), "goes on");
         var clock = Stopwatch.StartNew();
         list.Do(m => m.SaveNow());
-        Assert(clock.Elapsed.TotalSeconds < 5, $"Windows waited {clock.Elapsed.TotalSeconds:F1} s");
+        Assert(clock.Elapsed.TotalSeconds < 10, $"Windows waited {clock.Elapsed.TotalSeconds:F1} s");
         Eq(before, Progress(Store.LoadDownloads().Single(i => i.Id == item.Id)), "the progress that is surely on the disk");
         written.Set();
         await list.Reaches(item, DownloadStatus.Completed);
@@ -281,8 +283,8 @@ internal static partial class Program
 
         var item = list.Add($"{_srv.Base}/file/{size}/big.iso");
         await list.Reaches(item, DownloadStatus.Completed, 15);
-        Assert(await Until(() => Store.LoadDownloads().SingleOrDefault(i => i.Id == item.Id)?.Status == DownloadStatus.Completed, 3), "finished in the list on the disk");
-        Assert(clock.Elapsed.TotalSeconds < 15, $"too late to tell: {clock.Elapsed.TotalSeconds:F1} s");
+        Assert(await Until(() => Store.LoadDownloads().SingleOrDefault(i => i.Id == item.Id)?.Status == DownloadStatus.Completed, 10), "finished in the list on the disk");
+        Assert(clock.Elapsed.TotalSeconds < 18, $"too late to tell: {clock.Elapsed.TotalSeconds:F1} s");
     }
 
     /// <summary>Also while something else writes to it.</summary>

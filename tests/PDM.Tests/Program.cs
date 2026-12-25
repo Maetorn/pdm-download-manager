@@ -1079,8 +1079,8 @@ internal static partial class Program
         }, cts.Token);
         Assert(o1.Cancelled, "first run cancelled: " + o1 + " trace: " + (trace.Length > 600 ? trace.ToString()[^600..] : trace));
         Assert(dl1.Downloaded < size, "paused before end");
-        await Task.Delay(800); // let the server notice the closed sockets before measuring
-        var firstBytes = _srv.BytesServed;
+        await Task.Delay(800); // let the server notice the closed sockets
+        _srv.ResetCounters();
 
         var job2 = new DownloadJob
         {
@@ -1093,8 +1093,19 @@ internal static partial class Program
         Assert(o2.Completed, "resumed run completed: " + o2);
         Eq(path, path2, "same file");
         Eq(TestServer.ExpectedSha(size), Sha(path), "sha256 after resume");
-        var second = _srv.BytesServed - firstBytes;
-        Assert(second <= size - already + 2 * 1024 * 1024, $"resume did not re-download finished parts (second run {second}, needed {size - already})");
+        WentOn(dl1.SnapshotSegments());
+    }
+
+    /// <summary>
+    /// Nothing the server was asked for since its counters were reset begins in what was there already. (The number of bytes it sent
+    /// says less: it counts what still waits in the network's buffers, too.)
+    /// </summary>
+    private static void WentOn(IReadOnlyCollection<SegmentState> had)
+    {
+        Assert(had.Sum(s => s.Position - s.Start) > 0 && !_srv.Ranges.IsEmpty, "something was there, the rest was asked for");
+        foreach (var (from, _) in _srv.Ranges)
+            if (had.FirstOrDefault(s => from >= s.Start && from < s.Position) is { } there)
+                throw new Exception($"asked again for bytes from {from:N0} on, but {there.Start:N0} to {there.Position:N0} were there");
     }
 
     private static async Task TestChangedOnResume()
