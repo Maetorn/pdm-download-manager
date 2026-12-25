@@ -203,7 +203,6 @@ public sealed partial class YtDlpRunner
             if (!resume)
             {
                 TryDelete(part);
-                state.Parts.RemoveAll(p => p.Key == key);
                 saved = null;
             }
             var job = new DownloadJob
@@ -232,7 +231,12 @@ public sealed partial class YtDlpRunner
                 StallTimeout = settings.StallTimeout,
                 MaxRequestBytes = stream.ChunkSize > 0 ? stream.ChunkSize : 0,
             };
-            var engine = new HttpDownloader(job, options, Limiters);
+            var engine = new HttpDownloader(job, options, Limiters)
+            {
+                // From zero, whatever the reason: what the state on the disk says about an earlier file must not be believed
+                // for this one after a crash.
+                ResolveTempPath = _ => { ForgetPart(state, key); return part; },
+            };
             lock (_directLock)
             {
                 _engine = engine;
@@ -267,22 +271,21 @@ public sealed partial class YtDlpRunner
             parts.Add(part);
         }
 
-        var name = FileNames.MakeUnique(_folder, FileNames.Sanitize(plan.FileName, "video"));
-        var target = FileNames.CombineInside(_folder, name);
+        var name = FileNames.Sanitize(plan.FileName, "video");
+        string target;
         try
         {
-            if (parts.Count == 1)
-            {
-                File.Move(parts[0], target);
-            }
-            else
+            var file = parts[0];
+            if (parts.Count > 1)
             {
                 Stage = "merge";
                 var video = plan.Streams.FindIndex(s => s.HasVideo);
                 var audio = plan.Streams.FindIndex(s => s.HasAudio && !s.HasVideo);
                 if (video < 0 || audio < 0) return null;
-                if (!await MergeAsync(parts[video], parts[audio], target, ct).ConfigureAwait(false)) return null;
+                if (await MergeAsync(parts[video], parts[audio], Path.GetExtension(name), ct).ConfigureAwait(false) is not { } merged) return null;
+                file = merged;
             }
+            target = FileNames.MoveUnique(file, _folder, name);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -326,12 +329,23 @@ public sealed partial class YtDlpRunner
                 if (!done && state.Parts.Any(p => p.Key == key && p.Done)) return;
                 state.Parts.RemoveAll(p => p.Key == key);
                 state.Parts.Add(new DirectPartState { Key = key, Total = job.TotalBytes, Done = done, ETag = job.ETag, LastModified = job.LastModified, Segments = segments });
-                var tmp = StateFile + ".tmp";
-                File.WriteAllText(tmp, JsonSerializer.Serialize(state, PdmJson.Default.DirectState));
-                File.Move(tmp, StateFile, overwrite: true);
+                WriteState(state);
             }
             catch (Exception ex) { Log.Warn("Video: saving resume state failed: " + ex.GetType().Name); }
         }
+    }
+
+    private void ForgetPart(DirectState state, string key)
+    {
+        lock (_stateLock)
+            if (state.Parts.RemoveAll(p => p.Key == key) > 0) WriteState(state);
+    }
+
+    private void WriteState(DirectState state)
+    {
+        var tmp = StateFile + ".tmp";
+        File.WriteAllText(tmp, JsonSerializer.Serialize(state, PdmJson.Default.DirectState));
+        File.Move(tmp, StateFile, overwrite: true);
     }
 
     /// <summary>Asks yt-dlp which formats it would download for this quality, without downloading.</summary>
@@ -469,9 +483,9 @@ public sealed partial class YtDlpRunner
     }
 
     /// <summary>Joins picture and sound into one file without re-encoding.</summary>
-    private async Task<bool> MergeAsync(string video, string audio, string target, CancellationToken ct)
+    private async Task<string?> MergeAsync(string video, string audio, string ext, CancellationToken ct)
     {
-        var ext = Path.GetExtension(target).ToLowerInvariant();
+        ext = ext.ToLowerInvariant();
         var tmp = Path.Combine(TempDir, "merged" + ext);
         TryDelete(tmp);
         var psi = new ProcessStartInfo(_tools.FfmpegPath)
@@ -506,10 +520,9 @@ public sealed partial class YtDlpRunner
             var err = (await stderr.ConfigureAwait(false)).Trim();
             Log.Warn("Video: FFmpeg merge failed: " + (err.Length > 200 ? err[..200] : err));
             TryDelete(tmp);
-            return false;
+            return null;
         }
-        File.Move(tmp, target);
-        return true;
+        return tmp;
     }
 
     private static string SafeExt(string ext)

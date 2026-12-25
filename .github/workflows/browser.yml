@@ -16,7 +16,9 @@ permissions:
 jobs:
   edge:
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
+    # GitHub sends an e-mail for every failed run. On a work branch a failed job is only marked as failed, for the one who works there.
+    continue-on-error: ${{ github.ref != 'refs/heads/main' }}
     steps:
       - uses: actions/checkout@v4
         with:

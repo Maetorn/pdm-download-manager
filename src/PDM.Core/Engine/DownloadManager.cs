@@ -22,6 +22,10 @@ public sealed class DownloadManager : IDisposable
         public YtDlpRunner? Video;
         public RelayRoute? Route;
         public Task? Task;
+        /// <summary>The unfinished file (<see cref="DownloadItem.PartFile"/>, known here before the list hears of a new one).</summary>
+        public volatile string? PartFile;
+        /// <summary>The final name this run has chosen, kept from others while it lasts (<see cref="_chosen"/>).</summary>
+        public string? Chosen;
         public long LastBytes;
         public DateTime LastTick = DateTime.UtcNow;
         public double Speed;
@@ -29,11 +33,25 @@ public sealed class DownloadManager : IDisposable
         public bool StartAgain, FromZero;
         /// <summary>This download's own limit (the global one applies as well).</summary>
         public readonly SpeedLimiter Limiter = new();
+        /// <summary>When this run began, when the server's answer was there and when the last byte was (0: not known), for the log.</summary>
+        public readonly long Began = Stopwatch.GetTimestamp();
+        public long Answered, Loaded;
+
+        /// <summary>Where the time went, as text for the log.</summary>
+        public string Times()
+        {
+            var now = Stopwatch.GetTimestamp();
+            static double Seconds(long from, long to) => Stopwatch.GetElapsedTime(from, to).TotalSeconds;
+            return Answered == 0 || Loaded == 0 ? FormattableString.Invariant($"in {Seconds(Began, now):F2} s")
+                : FormattableString.Invariant($"in {Seconds(Began, now):F2} s: answer after {Seconds(Began, Answered):F2} s, loading {Seconds(Answered, Loaded):F2} s, renaming and virus scan {Seconds(Loaded, now):F2} s");
+        }
     }
 
     private readonly SynchronizationContext? _ctx;
     private readonly object _inlineGate = new();
     private readonly Dictionary<Guid, Running> _running = new();
+    /// <summary>Final names of downloads that start at the same moment and do not see each other's in the list yet.</summary>
+    private readonly HashSet<string> _chosen = new(StringComparer.OrdinalIgnoreCase);
     private readonly Timer _tickTimer;
     private readonly Timer _saveTimer;
     private volatile bool _dirty;
@@ -59,6 +77,10 @@ public sealed class DownloadManager : IDisposable
     public double TotalSpeed { get; private set; }
     public int ActiveCount => _running.Count;
 
+    /// <summary>How long the owner thread, the window's, let something wait at most while downloads run; the reader sets it back.</summary>
+    public TimeSpan LongestWait { get; set; }
+    private int _tickWaits;
+
     /// <summary>Test hook: engine options factory.</summary>
     public Func<EngineOptions>? EngineOptionsOverride { get; set; }
 
@@ -69,7 +91,19 @@ public sealed class DownloadManager : IDisposable
         Tools = tools ?? new ToolManager(AppPaths.ToolsDir);
         ApplySettings(settings);
         // Idle (nothing running, no retry waiting) the timer does not wake the UI thread at all.
-        _tickTimer = new Timer(_ => { if (_running.Count > 0 || _retriesPending || TotalSpeed > 0) Post(Tick); }, null, 500, 500);
+        _tickTimer = new Timer(_ =>
+        {
+            if (_running.Count == 0 && !_retriesPending && TotalSpeed <= 0) return;
+            if (Interlocked.Exchange(ref _tickWaits, 1) == 1) return; // the UI thread has not come to the last one yet
+            var asked = Stopwatch.GetTimestamp();
+            Post(() =>
+            {
+                Volatile.Write(ref _tickWaits, 0);
+                var waited = Stopwatch.GetElapsedTime(asked);
+                if (waited > LongestWait) LongestWait = waited;
+                Tick();
+            });
+        }, null, 500, 500);
         System.Net.NetworkInformation.NetworkChange.NetworkAvailabilityChanged += OnNetworkChanged;
         Browsers.Connected += client => Post(() => ContinueWithBrowser(client));
         _saveTimer = new Timer(_ =>
@@ -101,7 +135,11 @@ public sealed class DownloadManager : IDisposable
     private void UpdateGentleMode()
     {
         var want = Settings.GentleOnPc && IsBusy;
-        if (want != GentleMode.IsOn && !GentleMode.Set(want)) Log.Warn("Priority not changed");
+        if (want == GentleMode.IsOn) return;
+        if (!GentleMode.Set(want)) Log.Warn("Priority not changed");
+        // Not for this thread, the window's: it has little to do, but is to react like that of any other program (Highest in a
+        // process of low priority is what Normal is in others).
+        else if (_ctx != null) Thread.CurrentThread.Priority = want ? ThreadPriority.Highest : ThreadPriority.Normal;
     }
 
     private int _fileWork;
@@ -148,10 +186,25 @@ public sealed class DownloadManager : IDisposable
             _queueCounter = Math.Max(_queueCounter, item.QueueOrder);
             Items.Add(item);
         }
+        FindOldPartFiles();
         Pump();
     }
 
-    private readonly ListSaver _saver = new();
+    /// <summary>Lists from before 1.2.41 do not name the unfinished file: it was the final name with ".pdmdl", which several
+    /// downloads could take for theirs. It belongs to the one that got furthest. (Whether it is still there turns out when that
+    /// one goes on: a drive that does not answer must not hold up the start of PDM.)</summary>
+    private void FindOldPartFiles()
+    {
+        var known = Items.Select(i => i.PartFile).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in Items.Where(i => i is { PartFile: null, Kind: DownloadKind.Http, FullPath.Length: > 0 } && i.Status != DownloadStatus.Completed
+                                              && (i.Segments.Count > 0 || i.FinalUrl != null)).OrderByDescending(i => i.DownloadedBytes))
+        {
+            var part = item.FullPath + FileNames.PartFileEnding;
+            if (known.Add(part)) item.PartFile = part;
+        }
+    }
+
+    private readonly BackgroundSaver<List<DownloadItem>> _saver = new("list", Store.SaveDownloads);
     private int _saveTick;
     private int _checkpointing;
 
@@ -162,24 +215,75 @@ public sealed class DownloadManager : IDisposable
     /// </summary>
     public static readonly TimeSpan CheckpointInterval = TimeSpan.FromSeconds(30);
 
-    /// <summary>Writes the list in the background (the newest state wins). Owner thread.</summary>
+    /// <summary>
+    /// Shortest time between two saves nobody waits for; up to the second value when writing the list takes long, so that it does
+    /// not keep the disk busy for more than a tenth of the time. When many downloads begin, end or leave the list one after
+    /// another, one save for all of them does.
+    /// </summary>
+    private const int SaveIntervalMs = 1000, LongestSaveIntervalMs = 30_000;
+    private const long BigFile = 100_000_000;
+
+    private TaskCompletionSource<bool>? _saveAsked; // asked for, not begun yet; owner thread
+    private long _nextSave; // Environment.TickCount64
+
+    /// <summary>Writes the list in the background, now or within a second together with what changes until then. The result
+    /// tells whether it is on the disk. Owner thread.</summary>
     public Task<bool> Save()
     {
-        _dirty = false;
-        var saved = _saver.Save(Store.SerializeDownloads(Items.ToList()));
-        saved.ContinueWith(t => { if (!t.Result) _dirty = true; }, TaskScheduler.Default); // not written: the timer tries again
+        if (_saveAsked != null) return _saveAsked.Task;
+        var asked = _saveAsked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Begin() => Post(() => { if (!_disposed) WriteList(); });
+        var wait = Volatile.Read(ref _nextSave) - Environment.TickCount64;
+        if (wait <= 0) Begin();
+        else Task.Delay((int)wait).ContinueWith(_ => Begin(), TaskScheduler.Default);
+        return asked.Task;
+    }
+
+    /// <summary>For those who wait for the result: begins at once. Only when it is true may the browser drop its own copy.</summary>
+    public Task<bool> SaveAtOnce()
+    {
+        var saved = Save();
+        WriteList();
         return saved;
     }
 
-    /// <summary>Completes when every change so far is on the disk: only then may the browser drop its own copy.</summary>
-    public Task<bool> WhenSaved => _saver.WhenSaved;
+    private void WriteList()
+    {
+        if (_saveAsked is not { } asked) return;
+        _saveAsked = null;
+        _dirty = false;
+        var began = Environment.TickCount64;
+        Volatile.Write(ref _nextSave, began + SaveIntervalMs);
+        _saver.Save(Items.Select(i => i.Copy()).ToList()).ContinueWith(t =>
+        {
+            var now = Environment.TickCount64;
+            Volatile.Write(ref _nextSave, now + Math.Clamp(9 * (now - began), SaveIntervalMs, LongestSaveIntervalMs)); // the PC may have slept meanwhile
+            if (!t.Result) _dirty = true; // not written: the timer tries again
+            asked.SetResult(t.Result);
+        }, TaskScheduler.Default);
+    }
 
-    /// <summary>Everything to the disk now, partial files included, and waits for it (Windows is shutting down; tests).</summary>
+    /// <summary>
+    /// Everything to the disk now, partial files included, and waits for it (Windows is shutting down). When the disk is too busy for
+    /// the partial files, what was saved last counts (<see cref="CheckpointInterval"/>): nobody wants to wait for a download then.
+    /// </summary>
     public void SaveNow()
     {
-        foreach (var r in _running.Values)
-            if (r.Http != null) r.Item.Segments = r.Http.Checkpoint();
-        Save().GetAwaiter().GetResult(); // the writer never needs this thread
+        var runs = _running.Values.Where(r => r.Http != null).Select(r => (Run: r, Written: Task.Run(() => r.Http!.Checkpoint(gently: false)))).ToList();
+        Task.WaitAll([.. runs.Select(r => r.Written)], TimeSpan.FromSeconds(3));
+        foreach (var (run, written) in runs)
+            if (written.IsCompletedSuccessfully) NoteProgress(run, written.Result);
+        SaveAtOnce().GetAwaiter().GetResult(); // the writer never needs this thread
+    }
+
+    /// <summary>How far a running download is. Nothing to note while it still connects (what was saved before counts), nor when it
+    /// has just started over in a new file which the list does not know yet.</summary>
+    /// <param name="stopped">It loads no more: the number in the list, up to a second old, is brought up to date, too.</param>
+    private static void NoteProgress(Running run, List<SegmentState> segments, bool stopped = false)
+    {
+        if (segments.Count == 0 || run.PartFile != run.Item.PartFile) return;
+        run.Item.Segments = segments;
+        if (stopped) run.Item.DownloadedBytes = segments.Sum(s => s.Position - s.Start);
     }
 
     /// <summary>
@@ -206,7 +310,7 @@ public sealed class DownloadManager : IDisposable
             Post(() =>
             {
                 foreach (var (run, segments) in snaps)
-                    if (segments.Count > 0 && _running.TryGetValue(run.Item.Id, out var now) && now == run) run.Item.Segments = segments;
+                    if (_running.TryGetValue(run.Item.Id, out var now) && now == run) NoteProgress(run, segments);
                 Save();
             });
         }
@@ -217,7 +321,35 @@ public sealed class DownloadManager : IDisposable
 
     // ---------------- commands ----------------
 
+    /// <summary>Adds one download; one that is to start does so at once, also beyond the limit of downloads at the same time.</summary>
     public DownloadItem Add(AddRequest req)
+    {
+        var item = Create(req);
+        Insert([item]);
+        if (req.StartNow) StartNow(item);
+        Save();
+        return item;
+    }
+
+    /// <summary>Adds several. Those that are to start take turns: as many at the same time as the settings allow.</summary>
+    public List<DownloadItem> AddAll(IEnumerable<AddRequest> requests)
+    {
+        var items = requests.Select(Create).ToList(); // an unusable link is refused before any other is in the list
+        Insert(items);
+        Pump();
+        Save();
+        return items;
+    }
+
+    private void Insert(List<DownloadItem> items)
+    {
+        if (items.Count == 0) return;
+        foreach (var item in items) Items.Insert(0, item);
+        MarkDirty();
+        Log.Info($"Added {items[0].Kind} {FileNames.Redact(items[0].Url)}{(items.Count > 1 ? $" and {items.Count - 1} more" : "")}");
+    }
+
+    private DownloadItem Create(AddRequest req)
     {
         if (req.Kind == DownloadKind.Http && !FileNames.IsHttpUrl(req.Url, out _))
             throw new ArgumentException("Only http and https links can be downloaded.");
@@ -247,12 +379,6 @@ public sealed class DownloadManager : IDisposable
         };
         if (req.Cookies is { Count: > 0 } && Settings.AcceptBrowserCookies)
             item.ProtectedCookies = Dpapi.Protect(Cookies.Serialize(req.Cookies));
-
-        Items.Insert(0, item);
-        MarkDirty();
-        Log.Info($"Added {item.Kind} {FileNames.Redact(item.Url)}");
-        if (req.StartNow) StartNow(item);
-        Save();
         return item;
     }
 
@@ -290,18 +416,19 @@ public sealed class DownloadManager : IDisposable
     }
 
     /// <summary>
-    /// A download handed over by the browser while its add window is still open: saved in the list right away, paused
-    /// and in no queue, so it survives a crash or a closed app. The window replaces it (Download) or removes it (Cancel).
+    /// Downloads handed over by the browser while their add window is still open: saved in the list right away, paused
+    /// and in no queue, so they survive a crash or a closed app. The window replaces them (Download) or removes them (Cancel).
     /// </summary>
-    public DownloadItem AddPending(AddRequest req)
+    public List<DownloadItem> AddPending(IEnumerable<AddRequest> requests)
     {
-        var copy = req.Copy();
-        copy.StartNow = false;
-        var item = Add(copy);
-        item.QueueId = null;
-        MarkDirty();
-        Save();
-        return item;
+        var items = AddAll(requests.Select(r =>
+        {
+            var copy = r.Copy();
+            copy.StartNow = false;
+            return copy;
+        }));
+        foreach (var item in items) item.QueueId = null;
+        return items;
     }
 
     /// <summary>Starts immediately, even when the concurrent limit is reached.</summary>
@@ -340,7 +467,10 @@ public sealed class DownloadManager : IDisposable
     }
 
     /// <summary>An item for the same address (ignoring #fragment and a trailing slash), if any.</summary>
-    public DownloadItem? FindDuplicate(string url, IReadOnlyCollection<DownloadItem>? ignore = null)
+    public DownloadItem? FindDuplicate(string url, IReadOnlyCollection<DownloadItem>? ignore = null) => Duplicates(ignore)(url);
+
+    /// <summary><see cref="FindDuplicate"/> for many addresses: goes through the list only once.</summary>
+    public Func<string, DownloadItem?> Duplicates(IReadOnlyCollection<DownloadItem>? ignore = null)
     {
         static string Norm(string? u)
         {
@@ -349,10 +479,14 @@ public sealed class DownloadManager : IDisposable
             if (i >= 0) u = u[..i];
             return u.Trim().TrimEnd('/');
         }
-        var n = Norm(url);
-        if (n.Length == 0) return null;
-        return Items.FirstOrDefault(i => (ignore == null || !ignore.Contains(i))
-            && (string.Equals(Norm(i.Url), n, StringComparison.Ordinal) || string.Equals(Norm(i.FinalUrl), n, StringComparison.Ordinal)));
+        var known = new Dictionary<string, DownloadItem>(StringComparer.Ordinal);
+        foreach (var item in Items.Except(ignore ?? []))
+        {
+            known.TryAdd(Norm(item.Url), item);
+            known.TryAdd(Norm(item.FinalUrl), item);
+        }
+        known.Remove("");
+        return url => known.GetValueOrDefault(Norm(url));
     }
 
     // ---------------- automatic retry ----------------
@@ -391,6 +525,7 @@ public sealed class DownloadManager : IDisposable
     private void OnNetworkChanged(object? sender, System.Net.NetworkInformation.NetworkAvailabilityEventArgs e)
     {
         if (!e.IsAvailable) return;
+        Connector.Forget();
         Post(() =>
         {
             foreach (var item in Items.Where(i => i.Status == DownloadStatus.Error && i.RetryAt != null)) item.RetryAt = DateTime.Now;
@@ -546,26 +681,29 @@ public sealed class DownloadManager : IDisposable
         MarkDirty();
     }
 
-    /// <summary>Discards progress and downloads again from zero.</summary>
-    public void Restart(DownloadItem item)
+    /// <summary>Discards progress and downloads again from zero: one at once, several take turns.</summary>
+    public void Restart(IReadOnlyCollection<DownloadItem> items)
     {
-        if (_running.TryGetValue(item.Id, out var r))
+        foreach (var item in items)
         {
-            r.FromZero = true;
-            StartAgain(r);
-            return;
+            if (_running.TryGetValue(item.Id, out var r))
+            {
+                r.FromZero = true;
+                StartAgain(r);
+                continue;
+            }
+            ResetProgress(item);
+            item.RetryAt = null;
+            if (items.Count == 1) StartNow(item);
+            else item.Status = DownloadStatus.Queued;
         }
-        ResetProgress(item);
-        StartNow(item);
+        Pump();
     }
 
     private void ResetProgress(DownloadItem item)
     {
-        TryDelete(item.TempPath);
+        DropPartFile(item);
         DeleteVideoTemp(item);
-        item.Segments = new();
-        item.DownloadedBytes = 0;
-        item.SupportsResume = false;
         item.ETag = null;
         item.LastModified = null;
         item.FinalUrl = null;
@@ -604,28 +742,40 @@ public sealed class DownloadManager : IDisposable
     }
 
     /// <summary>Removes from the list. Partial files are always deleted; finished files only when asked (to the Recycle Bin).</summary>
-    public void Remove(DownloadItem item, bool deleteFile)
+    public void Remove(DownloadItem item, bool deleteFile) => Remove([item], deleteFile);
+
+    /// <inheritdoc cref="Remove(DownloadItem, bool)"/>
+    public void Remove(IReadOnlyCollection<DownloadItem> items, bool deleteFiles)
+    {
+        foreach (var item in items) TakeOut(item, deleteFiles);
+        MarkDirty();
+        Save();
+        Pump();
+        UpdateGentleMode();
+    }
+
+    /// <summary>Removed downloads that are still stopping; then their files are deleted. Owner thread.</summary>
+    private readonly List<Task> _leaving = [];
+
+    private void TakeOut(DownloadItem item, bool deleteFile)
     {
         if (_running.TryGetValue(item.Id, out var r))
         {
+            r.Http?.Discard();
             r.Cts.Cancel();
             lock (_running) _running.Remove(item.Id);
-            var temp = item.TempPath;
             var videoTemp = VideoTempToDelete(item); // decided here, on the owner thread; deleted once the job has stopped
-            r.Task?.ContinueWith(_ => { TryDelete(temp); DeleteDirectory(videoTemp); }, TaskScheduler.Default);
+            _leaving.RemoveAll(t => t.IsCompleted);
+            if (r.Task != null) _leaving.Add(r.Task.ContinueWith(_ => { TryDelete(r.PartFile); DeleteDirectory(videoTemp); }, TaskScheduler.Default));
         }
         else
         {
-            TryDelete(item.TempPath);
+            DropPartFile(item);
             DeleteVideoTemp(item);
         }
         if (deleteFile && item.Status == DownloadStatus.Completed && File.Exists(item.FullPath))
             RecycleBin.Send(item.FullPath);
         Items.Remove(item);
-        MarkDirty();
-        Save();
-        Pump();
-        UpdateGentleMode();
     }
 
     public void ClearCompleted()
@@ -644,6 +794,16 @@ public sealed class DownloadManager : IDisposable
         if (item.Kind != DownloadKind.Video) return null;
         // Only the job's own folder; an old shared folder is left for whichever job adopts it.
         return YtDlpRunner.JobTempDir(item.Url, item.Video ?? new VideoOptions(), item.Id);
+    }
+
+    /// <summary>The unfinished file and all that is known about it.</summary>
+    private static void DropPartFile(DownloadItem item)
+    {
+        TryDelete(item.PartFile);
+        item.PartFile = null;
+        item.Segments = new();
+        item.DownloadedBytes = 0;
+        item.SupportsResume = false;
     }
 
     private static void DeleteDirectory(string? dir)
@@ -740,7 +900,7 @@ public sealed class DownloadManager : IDisposable
         var cookies = Cookies.Build(Cookies.Deserialize(Dpapi.Unprotect(item.ProtectedCookies)));
         Uri.TryCreate(item.Url, UriKind.Absolute, out var url);
         Uri.TryCreate(item.FinalUrl, UriKind.Absolute, out var finalUrl);
-        var hasProgress = item.Segments.Count > 0 && File.Exists(item.TempPath);
+        var hasProgress = item.Segments.Count > 0 && item.PartFile != null; // the engine looks whether it is there: a drive may have to wake up
         var job = new DownloadJob
         {
             Url = url!,
@@ -750,7 +910,7 @@ public sealed class DownloadManager : IDisposable
             Cookies = cookies,
             Route = run.Route,
             ExpectedType = item.ContentType,
-            TempPath = hasProgress ? item.TempPath : null,
+            TempPath = hasProgress ? item.PartFile : null,
             TotalBytes = item.TotalBytes,
             SupportsRanges = item.SupportsResume,
             ETag = item.ETag,
@@ -764,25 +924,36 @@ public sealed class DownloadManager : IDisposable
         var folder = item.Folder;
         var explicitFolder = !string.Equals(folder, Settings.DownloadFolder, StringComparison.OrdinalIgnoreCase);
         var takenPaths = Items.Where(i => i != item && i.Status != DownloadStatus.Completed).Select(i => i.FullPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var oldTemp = item.TempPath;
+        run.PartFile = item.PartFile;
 
         var dl = new HttpDownloader(job, MakeOptions(item), run.Limiter, GlobalLimiter);
         run.Http = dl;
         dl.Status = s => Post(() => item.StatusDetail = s); // "changed"; waiting for a retry is read in Tick
-        dl.Probed = info => Post(() =>
+        dl.Probed = (info, fromZero) =>
         {
-            item.TotalBytes = info.TotalBytes;
-            item.SupportsResume = info.SupportsRanges && info.StatusCode == 206;
-            item.ContentType = info.ContentType ?? item.ContentType;
-            item.ETag = info.ETag;
-            item.LastModified = info.LastModified;
-            item.FinalUrl = info.FinalUrl.AbsoluteUri;
-            item.Status = DownloadStatus.Downloading;
-            MarkDirty();
-        });
+            run.Answered = Stopwatch.GetTimestamp();
+            Post(() =>
+            {
+                // In one step with the data of the new file: the list can be saved at any moment, and after a crash old
+                // progress with new data would make a file that looks complete and is not.
+                if (fromZero)
+                {
+                    item.Segments = new();
+                    item.DownloadedBytes = 0;
+                }
+                item.TotalBytes = info.TotalBytes;
+                item.SupportsResume = info.SupportsRanges && info.StatusCode == 206;
+                item.ContentType = info.ContentType ?? item.ContentType;
+                item.ETag = info.ETag;
+                item.LastModified = info.LastModified;
+                item.FinalUrl = info.FinalUrl.AbsoluteUri;
+                item.Status = DownloadStatus.Downloading;
+                MarkDirty();
+            });
+        };
         dl.ResolveTempPath = info =>
         {
-            // Fresh start: settle on the final name (server name if we only had a guess) and make it unique.
+            // From zero: settle on the final name (server name if we only had a guess) and make it unique.
             var name = fileName;
             if (autoName)
             {
@@ -797,19 +968,27 @@ public sealed class DownloadManager : IDisposable
                 if (sub.Length > 0) dir = Path.Combine(folder, sub);
             }
             Directory.CreateDirectory(dir);
+            // What it had is useless now. (By pattern: also what the list has never heard of.)
+            TryDelete(run.PartFile);
+            foreach (var left in Directory.EnumerateFiles(dir, FileNames.PartFilePattern(item.Id))) TryDelete(left);
             // Refuse before writing anything when the file cannot fit (sparse preallocation would only fail later).
             if (!DiskSpace.HasRoomFor(dir, info.TotalBytes)) throw DiskSpace.NotEnoughSpace();
-            if (!hasProgress) TryDelete(oldTemp);
-            name = FileNames.MakeUnique(dir, name, p => takenPaths.Contains(p));
-            var full = FileNames.CombineInside(dir, name);
+            lock (_chosen)
+            {
+                name = FileNames.MakeUnique(dir, name, p => takenPaths.Contains(p) || _chosen.Contains(p));
+                _chosen.Add(run.Chosen = FileNames.CombineInside(dir, name));
+            }
+            var part = run.PartFile = FileNames.NewPartFile(run.Chosen, item.Id);
+            (folder, fileName) = (dir, name);
             Post(() =>
             {
                 item.Folder = dir;
                 item.FileName = name;
                 item.AutoName = false;
+                item.PartFile = part;
                 MarkDirty();
             });
-            return full + ".pdmdl";
+            return part;
         };
 
         DownloadOutcome outcome;
@@ -823,23 +1002,17 @@ public sealed class DownloadManager : IDisposable
             outcome = DownloadOutcome.Fail(DownloadErrorKind.Unknown, 0, ex.Message);
         }
 
+        run.Loaded = Stopwatch.GetTimestamp();
         var segments = dl.SnapshotSegments();
-        var tempPath = job.TempPath;
         ScanResult? scan = null;
         string? finalPath = null;
         string? hash = null;
-        if (outcome.Completed && tempPath != null)
+        if (outcome.Completed && job.TempPath != null)
         {
             Post(() => { item.Status = DownloadStatus.Processing; item.DownloadedBytes = dl.TotalBytes; });
             try
             {
-                finalPath = tempPath.EndsWith(".pdmdl", StringComparison.OrdinalIgnoreCase) ? tempPath[..^6] : tempPath + ".done";
-                if (File.Exists(finalPath))
-                {
-                    var dir = Path.GetDirectoryName(finalPath)!;
-                    finalPath = Path.Combine(dir, FileNames.MakeUnique(dir, Path.GetFileName(finalPath)));
-                }
-                File.Move(tempPath, finalPath);
+                finalPath = FileNames.MoveUnique(job.TempPath, folder, fileName);
                 if (Settings.ScanWithAttachmentServices)
                     scan = AttachmentScanner.Scan(finalPath, item.FinalUrl ?? item.Url, item.Referrer);
                 else
@@ -853,6 +1026,7 @@ public sealed class DownloadManager : IDisposable
                 outcome = DownloadOutcome.Fail(DownloadErrorKind.FileSystem, 0, ex.Message);
             }
         }
+        if (run.Chosen != null) lock (_chosen) _chosen.Remove(run.Chosen);
 
         Post(() => Finished(run, outcome, segments, finalPath, scan, hash, dl.TotalBytes));
     }
@@ -895,7 +1069,7 @@ public sealed class DownloadManager : IDisposable
         run.Cts.Dispose();
         if (!Items.Contains(item)) { Pump(); return; } // removed meanwhile
 
-        if (segments is { Count: > 0 }) item.Segments = segments;
+        if (segments != null) NoteProgress(run, segments, stopped: true);
         NoteRoute(run);
         if (_shuttingDown && outcome.Cancelled)
         {
@@ -920,6 +1094,7 @@ public sealed class DownloadManager : IDisposable
             item.DownloadedBytes = item.TotalBytes > 0 ? item.TotalBytes : item.DownloadedBytes;
             item.ProtectedCookies = null; // not needed any more
             item.Segments = new();
+            item.PartFile = null; // has its final name
             item.CompletedAt = DateTime.Now;
             if (hash != null) item.Sha256 = hash;
 
@@ -941,7 +1116,7 @@ public sealed class DownloadManager : IDisposable
             {
                 item.Status = DownloadStatus.Completed;
                 item.InQueue = false;
-                Log.Info($"Completed {item.FileName}");
+                Log.Info($"Completed {item.FileName} {run.Times()}");
                 History.Record(item);
                 Completed?.Invoke(item);
             }
@@ -963,11 +1138,7 @@ public sealed class DownloadManager : IDisposable
         {
             if (outcome.Error is DownloadErrorKind.ContentChanged or DownloadErrorKind.RangeUnsupported)
             {
-                // Saved progress is useless now.
-                TryDelete(item.TempPath);
-                item.Segments = new();
-                item.DownloadedBytes = 0;
-                item.SupportsResume = false;
+                DropPartFile(item); // useless now
             }
             item.Status = DownloadStatus.Error;
             item.Error = outcome.ErrorCode;
@@ -982,14 +1153,16 @@ public sealed class DownloadManager : IDisposable
         }
 
         MarkDirty();
-        Save();
+        // After a crash PDM loads again what the list on the disk does not call finished: for a big file that is not put off.
+        if (item.Status == DownloadStatus.Completed && item.TotalBytes >= BigFile) SaveAtOnce();
+        else Save();
         Pump();
         UpdateGentleMode();
 
         // Finished only when the last job ended by itself: a pause or a stopped queue is not the end (the after-queue
-        // action may be sleep or shutdown), nor is a download still waiting for its automatic retry.
+        // action may be sleep or shutdown), nor is a download still waiting for its automatic retry or for the browser.
         if (queueId != null && !outcome.Cancelled
-            && !Items.Any(i => i.QueueId == queueId && (i.IsActive || i.Status == DownloadStatus.Queued || i.RetryAt != null)))
+            && !Items.Any(i => i.QueueId == queueId && (i.IsActive || i.Status == DownloadStatus.Queued || i.RetryAt != null || WaitsForBrowser(i))))
             QueueFinished?.Invoke(queueId);
     }
 
@@ -1070,7 +1243,7 @@ public sealed class DownloadManager : IDisposable
 
     private void Post(Action a)
     {
-        if (_ctx != null) _ctx.Post(_ => { try { a(); } catch (Exception ex) { Log.Error("UI callback failed", ex); } }, null);
+        if (_ctx != null) _ctx.Post(static work => { try { ((Action)work!)(); } catch (Exception ex) { Log.Error("UI callback failed", ex); } }, a);
         else lock (_inlineGate) a();
     }
 
@@ -1081,17 +1254,13 @@ public sealed class DownloadManager : IDisposable
         List<Running> runs;
         lock (_running) runs = _running.Values.ToList();
         foreach (var r in runs) r.Cts.Cancel();
-        try { await Task.WhenAll(runs.Select(r => r.Task ?? Task.CompletedTask)).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(true); } catch { }
+        try { await Task.WhenAll(runs.Select(r => r.Task ?? Task.CompletedTask).Concat(_leaving)).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(true); } catch { }
         foreach (var r in runs)
         {
-            if (r.Http != null)
-            {
-                var segs = r.Http.SnapshotSegments();
-                if (segs.Count > 0) r.Item.Segments = segs;
-            }
+            if (r.Http != null) NoteProgress(r, r.Http.SnapshotSegments(), stopped: true);
             if (r.Item.IsActive) r.Item.Status = DownloadStatus.Queued;
         }
-        await Save().ConfigureAwait(true);
+        await SaveAtOnce().ConfigureAwait(true);
         History.Flush();
     }
 

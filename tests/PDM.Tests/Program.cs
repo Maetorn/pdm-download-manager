@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -81,8 +83,10 @@ internal static partial class Program
         Run("Queues: old 'inQueue' lists load into the main queue; queue ids round-trip", TestQueueIds);
         Run("Archives: zip extracts into a new folder; '..' entry refused and nothing left behind", TestZipExtract);
         Run("History: totals per day, survives reload, clear", TestHistory);
-        await RunAsync("List: written in the background, the caller does not wait for the disk, the newest state wins", TestListSaver);
+        await RunAsync("List: written in the background, the caller does not wait for the disk, the newest state wins; file in use → tries again, then says no", TestListSaver);
         Run("Export/import: .json round trip, links found in text, only http(s), no duplicates", TestListTransfer);
+        await RunAsync("Log: written in the background, in order, without secrets; the caller never waits for the file", TestLog);
+        await RunAsync("The window's thread: waits neither for the history to be read nor, with the settings, for a long list; how long it kept others waiting is known", TestWindowThread);
         Run("Proxy: address parsing (host:port, http, socks5; bad ones refused)", TestProxyParse);
         Run("Grabber: links from HTML (relative, <base>, entities, no javascript:/#)", TestExtractLinks);
         Run("Convert: FFmpeg stream info and codec choice (copy what fits, H.264/AAC otherwise)", TestConvertPlan);
@@ -97,6 +101,7 @@ internal static partial class Program
         await RunAsync("3b Resume after server file changed → restarts from zero", TestChangedOnResume);
         await RunAsync("3c Resume when the server dropped its ETag (same size, new bytes) → restarts, no mix", TestEtagGoneOnResume);
         await RunAsync("3d A web page in place of the file: says so, saves nothing, keeps what is there", TestPageInstead);
+        await RunAsync("3e The disk is busy, or a virus scanner has the finished file open → it gets its name all the same, a little later", TestFileInUse);
         await RunAsync("7a Connection drops → retries, hash OK", TestDrops);
         await RunAsync("7b 429 + Retry-After → waits and succeeds", Test429);
         await RunAsync("7c 404 → fails with HTTP 404", Test404);
@@ -113,6 +118,16 @@ internal static partial class Program
         await RunAsync("Manager: add → complete → renamed, Mark-of-the-Web, saved list", TestManagerEndToEnd);
         await RunAsync("Manager: expected SHA-256 mismatch → error", TestManagerHashMismatch);
         await RunAsync("Manager: cancel/remove deletes partial file", TestManagerRemove);
+        await RunAsync("List: another download of the same name does not touch the progress of a paused one", TestSameName);
+        await RunAsync("List: twelve downloads at once that the server calls the same → twelve files, SHA-256", TestSameServerName);
+        await RunAsync("List: a crash right after a download had to start over → no old progress for the new file, SHA-256", TestCrashAfterStartingOver);
+        await RunAsync("List: 500 links with 10,000 records → never more at once than allowed, all there, the window's thread stays free", TestManyLinks);
+        await RunAsync("Queue: a download waits for the browser → not finished, the after-queue action does not come yet", Relayed(TestQueueWaitsForBrowser));
+        await RunAsync("List: from before 1.2.41 → a half-finished download goes on, another of the same name does not take its file", TestOldList);
+        await RunAsync("List: Windows shuts down while a half-finished download is connecting → its progress is saved", TestSaveWhileConnecting);
+        await RunAsync("List: Windows shuts down while the disk is busy → PDM is not in its way, the saved progress is what is on the disk", TestSaveOnBusyDisk);
+        await RunAsync("List: a running download is removed and PDM ends at once, on a busy disk → nothing is left in the folder", TestRemoveThenExit);
+        await RunAsync("List: a big file is called finished on the disk at once, also after a slow save", TestBigFileSavedAtOnce);
         await RunAsync("Queues: a queue with 1-at-a-time runs its downloads one after another, then reports finished", TestQueueOneAtATime);
         await RunAsync("Queues: stopping a queue is not \"finished\" (no sleep/shutdown), and no auto retry restarts it", TestQueueStopIsNotFinished);
         await RunAsync("Site grabber: a page whose body stops is given up after the stall limit, not held for the whole timeout", TestGrabberBodyStall);
@@ -127,6 +142,8 @@ internal static partial class Program
         await RunAsync("yt-dlp cookies: YouTube without cookies first; login sites with them; the other choice on failure", TestYtDlpCookieChoice);
         await RunAsync("Video: no useless second run, HLS pieces in parallel, the stream the browser found when a page fails", TestVideoRecovery);
         await RunAsync("Engine: a server that serves only two connections → fewer are used; one that never answers → network error", TestFewConnectionsAllowed);
+        await RunAsync("Connecting: several addresses of a server are tried side by side, the first that answers is used", TestConnector);
+        await RunAsync("Connecting: a dead IPv6 address (localhost) costs a quarter of a second once, then nothing", TestConnectLocalhost);
         await RunAsync("Browser route: requests and answers arrive unchanged, flow control, cancel, browser closed", TestRelaySession);
         await RunAsync("Browser route: garbage or too much data from the browser's side", TestRelayGarbage);
         await RunAsync("Browser route: which browser a job may use; those not needed are let go", TestRelayHub);
@@ -214,8 +231,10 @@ internal static partial class Program
     {
         _fail++;
         Report.Add($"FAIL  {name}\n      {ex.GetType().Name}: {ex.Message}");
+        if (ex.GetType() != typeof(Exception)) foreach (var line in (ex.StackTrace ?? "").Split('\n').Take(5)) Report.Add("      " + line.Trim()); // not from a check in the test
         // What PDM itself wrote down shortly before usually explains it.
-        try { foreach (var line in Directory.GetFiles(AppPaths.LogDir, "*.log").SelectMany(File.ReadLines).TakeLast(6)) Report.Add("      log: " + line); } catch (IOException) { }
+        Log.Flush();
+        try { foreach (var line in Directory.GetFiles(AppPaths.LogDir, "*.log").SelectMany(File.ReadLines).TakeLast(25)) Report.Add("      log: " + line); } catch (IOException) { }
         Console.Write('F');
     }
 
@@ -266,9 +285,17 @@ internal static partial class Program
         var dir = Path.Combine(_work, "uniq");
         Directory.CreateDirectory(dir);
         File.WriteAllText(Path.Combine(dir, "a.zip"), "x");
-        File.WriteAllText(Path.Combine(dir, "a (1).zip.pdmdl"), "x");
+        File.WriteAllText(Path.Combine(dir, "a (1).zip"), "x");
         Eq("a (2).zip", FileNames.MakeUnique(dir, "a.zip"), "unique");
         Eq("b.zip", FileNames.MakeUnique(dir, "b.zip"), "free");
+        // Finished files that come at the same moment, from many threads: each gets a name, none is overwritten.
+        var files = Enumerable.Range(0, 40).Select(i => Path.Combine(dir, $"finished{i}.tmp")).ToList();
+        foreach (var f in files) File.WriteAllText(f, f);
+        // (Only Windows gives a file a free name in one step; elsewhere .NET looks first and then renames.)
+        var threads = OperatingSystem.IsWindows() ? 8 : 1;
+        var moved = files.AsParallel().WithDegreeOfParallelism(threads).Select(f => (Was: f, Is: FileNames.MoveUnique(f, dir, "a.zip"))).ToList();
+        Assert(moved.All(m => File.ReadAllText(m.Is) == m.Was), "every file is where MoveUnique says");
+        Eq("x", File.ReadAllText(Path.Combine(dir, "a.zip")), "the one that was there first");
     }
 
     private static void TestDpapi()
@@ -1055,8 +1082,8 @@ internal static partial class Program
         }, cts.Token);
         Assert(o1.Cancelled, "first run cancelled: " + o1 + " trace: " + (trace.Length > 600 ? trace.ToString()[^600..] : trace));
         Assert(dl1.Downloaded < size, "paused before end");
-        await Task.Delay(800); // let the server notice the closed sockets before measuring
-        var firstBytes = _srv.BytesServed;
+        await Task.Delay(800); // let the server notice the closed sockets
+        _srv.ResetCounters();
 
         var job2 = new DownloadJob
         {
@@ -1069,8 +1096,19 @@ internal static partial class Program
         Assert(o2.Completed, "resumed run completed: " + o2);
         Eq(path, path2, "same file");
         Eq(TestServer.ExpectedSha(size), Sha(path), "sha256 after resume");
-        var second = _srv.BytesServed - firstBytes;
-        Assert(second <= size - already + 2 * 1024 * 1024, $"resume did not re-download finished parts (second run {second}, needed {size - already})");
+        WentOn(dl1.SnapshotSegments());
+    }
+
+    /// <summary>
+    /// Nothing the server was asked for since its counters were reset begins in what was there already. (The number of bytes it sent
+    /// says less: it counts what still waits in the network's buffers, too.)
+    /// </summary>
+    private static void WentOn(IReadOnlyCollection<SegmentState> had)
+    {
+        Assert(had.Sum(s => s.Position - s.Start) > 0 && !_srv.Ranges.IsEmpty, "something was there, the rest was asked for");
+        foreach (var (from, _) in _srv.Ranges)
+            if (had.FirstOrDefault(s => from >= s.Start && from < s.Position) is { } there)
+                throw new Exception($"asked again for bytes from {from:N0} on, but {there.Start:N0} to {there.Position:N0} were there");
     }
 
     private static async Task TestChangedOnResume()
@@ -1087,6 +1125,62 @@ internal static partial class Program
         var (o, p, _) = await Download(job.Url.AbsoluteUri, 4, job);
         Assert(o.Completed, "completed: " + o);
         Eq(TestServer.ExpectedSha(size, 2), Sha(p), "new content, not a mix");
+    }
+
+    private static async Task TestFileInUse()
+    {
+        // The last byte arrives while PDM is forcing the file to a busy disk. Windows would keep the file open until that has ended.
+        const long size = 6L * 1024 * 1024;
+        using ManualResetEventSlim writing = new(), written = new();
+        var path = Path.Combine(_work, "busy disk.bin");
+        var options = new EngineOptions { Connections = 4, WhileFlushing = () => { writing.Set(); written.Wait(20_000); } };
+        var dl = new HttpDownloader(new DownloadJob { Url = new Uri($"{_srv.Base}/file/{size}?mode=slow") }, options) { ResolveTempPath = _ => path };
+        var run = dl.RunAsync(CancellationToken.None);
+        Assert(await Until(() => dl.Downloaded > size / 4, 20), "it runs");
+        var checkpoint = Task.Run(() => dl.Checkpoint());
+        Assert(writing.Wait(10_000), "a checkpoint");
+        Assert(await Until(() => dl.Downloaded == size, 20), "all there");
+        await Task.Delay(500);
+        Assert(!run.IsCompleted, "not done while the file is still open");
+        written.Set();
+        Assert((await run).Completed, "completed");
+        File.Move(path, path + ".done");
+        Eq(TestServer.ExpectedSha(size), Sha(path + ".done"), "sha256");
+        await checkpoint;
+
+        // Something else has it open for some seconds. (Only Windows refuses a new name then.)
+        using var list = new TestList("in use");
+        var item = list.Add($"{_srv.Base}/file/{size}/scanned.zip?mode=slow");
+        Assert(await Until(() => item.DownloadedBytes > 0, 20), "it runs, too");
+        using (new FileStream(item.PartFile!, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            Assert(await Until(() => item.Status is not (DownloadStatus.Connecting or DownloadStatus.Downloading), 20), "loaded");
+            await Task.Delay(2500);
+            if (OperatingSystem.IsWindows()) Eq(DownloadStatus.Processing, item.Status, "it waits: " + item.Error);
+        }
+        await list.Reaches(item, DownloadStatus.Completed, 20);
+        Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256 of the second");
+        Eq(0, list.PartialFiles.Length, "nothing left over");
+
+        // A folder PDM may not write to: that will not change, so no long wait before the error.
+        if (!OperatingSystem.IsWindows()) return;
+        var closed = Directory.CreateDirectory(Path.Combine(_work, "closed"));
+        var (rules, no) = (closed.GetAccessControl(), new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.Write, AccessControlType.Deny));
+        rules.AddAccessRule(no);
+        closed.SetAccessControl(rules);
+        var clock = Stopwatch.StartNew();
+        try
+        {
+            FileNames.MoveUnique(item.FullPath, closed.FullName, "a.zip");
+            throw new Exception("moved into the closed folder");
+        }
+        catch (UnauthorizedAccessException) { Assert(clock.Elapsed.TotalSeconds < 10, $"the error came after {clock.Elapsed.TotalSeconds:F1} s"); }
+        finally
+        {
+            rules.RemoveAccessRule(no);
+            closed.SetAccessControl(rules);
+        }
+        Assert(File.Exists(item.FullPath), "the file is still there");
     }
 
     /// <summary>A login, an expired link or a notice of the provider comes with status 200, as if it were the file.</summary>
@@ -1123,11 +1217,10 @@ internal static partial class Program
         Eq("page", o.ErrorCode, "still expired: " + o);
         Eq(stamp, File.GetLastWriteTimeUtc(path), "nothing was written");
         // The address behind the redirect has expired, the original one is fine.
-        var before = _srv.BytesServed;
-        (o, _, _) = await Download("", 4, Again($"/file/{size}?mode=drop,expires", $"/file/{size}"));
+        (o, var last, _) = await Download("", 4, Again($"/file/{size}?mode=drop,expires", $"/file/{size}"));
         Assert(o.Completed, "asked the original address: " + o);
+        Eq(path, last, "goes on in the same file, without starting over");
         Eq(TestServer.ExpectedSha(size), Sha(path), "sha256");
-        Assert(_srv.BytesServed - before <= size - had + 2 * 1024 * 1024, "without starting over");
     }
 
     private static async Task TestEtagGoneOnResume()
@@ -1302,6 +1395,7 @@ internal static partial class Program
     private sealed class TestContext : SynchronizationContext
     {
         private readonly System.Collections.Concurrent.BlockingCollection<(SendOrPostCallback, object?)> _queue = new();
+        public TimeSpan Busy, Longest;
 
         public TestContext()
         {
@@ -1310,30 +1404,45 @@ internal static partial class Program
                 SetSynchronizationContext(this);
                 foreach (var (d, state) in _queue.GetConsumingEnumerable())
                 {
+                    var began = Stopwatch.GetTimestamp();
                     try { d(state); }
                     catch (Exception ex) { Console.Error.WriteLine("Posted work failed: " + ex); }
+                    var took = Stopwatch.GetElapsedTime(began);
+                    Busy += took;
+                    if (took > Longest) Longest = took;
                 }
             }) { IsBackground = true, Name = "TestContext" };
             thread.Start();
         }
 
         public override void Post(SendOrPostCallback d, object? state) => _queue.Add((d, state));
+
+        /// <summary>Runs something on this thread and waits for it.</summary>
+        public T Do<T>(Func<T> act)
+        {
+            var done = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Post(_ => { try { done.SetResult(act()); } catch (Exception ex) { done.SetException(ex); } }, null);
+            return done.Task.WaitAsync(TimeSpan.FromSeconds(60)).GetAwaiter().GetResult();
+        }
+
+        public void Do(Action act) => Do(() => { act(); return 0; });
     }
 
     private static async Task<(DownloadManager, DownloadItem)> ManagerDownload(string url, string? expectedSha = null, Action<DownloadManager, DownloadItem>? during = null)
     {
         var folder = Path.Combine(_work, "dl-" + Guid.NewGuid().ToString("N")[..6]);
         var settings = new AppSettings { DownloadFolder = folder, ScanWithAttachmentServices = true };
-        var mgr = new DownloadManager(settings, new TestContext());
+        var ui = new TestContext();
+        var mgr = new DownloadManager(settings, ui);
         mgr.EngineOptionsOverride = () => new EngineOptions { Connections = 4, RetryDelayScale = 0.05 };
-        DownloadItem? item = null;
         var done = new TaskCompletionSource();
         mgr.Completed += _ => done.TrySetResult();
         mgr.Failed += _ => done.TrySetResult();
-        lock (mgr) item = mgr.Add(new AddRequest { Url = url, ExpectedSha256 = expectedSha, Referrer = "https://example.com/page" });
+        var item = ui.Do(() => mgr.Add(new AddRequest { Url = url, ExpectedSha256 = expectedSha, Referrer = "https://example.com/page" }));
         during?.Invoke(mgr, item);
         await done.Task.WaitAsync(TimeSpan.FromMinutes(1));
         await Task.Delay(300);
+        await ui.Do(mgr.SaveAtOnce);
         return (mgr, item);
     }
 
@@ -1345,7 +1454,8 @@ internal static partial class Program
         Eq("naïve café üß.bin", item.FileName, "server name used");
         Eq(Path.Combine(mgr.Settings.DownloadFolder, "Programs"), item.Folder, "IDM-style category folder (.bin → Programs)");
         Assert(File.Exists(item.FullPath), "final file exists");
-        Assert(!File.Exists(item.TempPath), "temp file gone");
+        Eq(0, Directory.GetFiles(item.Folder, "*.pdmdl").Length, "partial files left over");
+        Eq(null, item.PartFile, "partial file");
         Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256");
         Assert((File.GetAttributes(item.FullPath) & FileAttributes.SparseFile) == 0, "an ordinary file, not a sparse one (Windows does not mount sparse .iso files)");
         // Attachment Services treats 127.0.0.1 as the local intranet and may not add a mark; write check is done separately.
@@ -1354,7 +1464,6 @@ internal static partial class Program
         File.WriteAllText(probe, "x");
         AttachmentScanner.WriteZoneIdentifier(probe, "https://example.com/a.exe", "https://example.com/");
         Assert(AttachmentScanner.HasZoneIdentifier(probe), "Zone.Identifier written");
-        mgr.SaveNow();
         var reloaded = Store.LoadDownloads();
         Assert(reloaded.Any(d => d.Id == item.Id && d.Status == DownloadStatus.Completed), "persisted");
         Assert(item.ProtectedCookies == null, "no cookies kept after completion");
@@ -1373,13 +1482,13 @@ internal static partial class Program
     private static async Task TestManagerRemove()
     {
         var folder = Path.Combine(_work, "rm");
-        var mgr = new DownloadManager(new AppSettings { DownloadFolder = folder }, new TestContext());
-        DownloadItem item;
-        lock (mgr) item = mgr.Add(new AddRequest { Url = $"{_srv.Base}/file/{40L * 1024 * 1024}?mode=slow" });
+        var ui = new TestContext();
+        var mgr = new DownloadManager(new AppSettings { DownloadFolder = folder }, ui);
+        var item = ui.Do(() => mgr.Add(new AddRequest { Url = $"{_srv.Base}/file/{40L * 1024 * 1024}?mode=slow" }));
         for (var i = 0; i < 200 && item.DownloadedBytes < 1024 * 1024; i++) await Task.Delay(25);
-        var temp = item.TempPath;
+        var temp = item.PartFile;
         Assert(File.Exists(temp), "partial file exists while running");
-        lock (mgr) mgr.Remove(item, deleteFile: true);
+        ui.Do(() => mgr.Remove(item, deleteFile: true));
         for (var i = 0; i < 100 && File.Exists(temp); i++) await Task.Delay(50);
         Assert(!File.Exists(temp), "partial file deleted");
         mgr.Dispose();
@@ -1391,18 +1500,14 @@ internal static partial class Program
         var settings = new AppSettings { DownloadFolder = folder, MaxConcurrentDownloads = 3 };
         settings.Normalize();
         settings.Queues.Add(new QueueInfo { Id = "q1", Name = "Night", MaxConcurrent = 1 });
-        var mgr = new DownloadManager(settings, new TestContext());
+        var ui = new TestContext();
+        var mgr = new DownloadManager(settings, ui);
         mgr.EngineOptionsOverride = () => new EngineOptions { Connections = 2, RetryDelayScale = 0.05 };
         var finished = new List<string>();
         mgr.QueueFinished += id => { lock (finished) finished.Add(id); };
-        var items = new List<DownloadItem>();
-        lock (mgr)
-        {
-            for (var i = 0; i < 3; i++)
-                items.Add(mgr.Add(new AddRequest { Url = $"{_srv.Base}/file/{3L * 1024 * 1024 + i}?mode=slow", StartNow = false, QueueId = "q1" }));
-        }
+        var items = ui.Do(() => Enumerable.Range(0, 3).Select(i => mgr.Add(new AddRequest { Url = $"{_srv.Base}/file/{3L * 1024 * 1024 + i}?mode=slow", StartNow = false, QueueId = "q1" })).ToList());
         Assert(items.All(i => i.QueueId == "q1" && i.Status == DownloadStatus.Paused), "added paused to q1");
-        lock (mgr) mgr.StartQueue("q1");
+        ui.Do(() => mgr.StartQueue("q1"));
         var maxActive = 0;
         for (var t = 0; t < 1200 && !items.All(i => i.Status is DownloadStatus.Completed or DownloadStatus.Error); t++)
         {
@@ -1422,25 +1527,23 @@ internal static partial class Program
         var settings = new AppSettings { DownloadFolder = Path.Combine(_work, "queue-stop"), MaxConcurrentDownloads = 3, AutoRetry = true };
         settings.Normalize();
         settings.Queues.Add(new QueueInfo { Id = "q2", Name = "Stop", MaxConcurrent = 1 });
-        var mgr = new DownloadManager(settings, new TestContext());
+        var ui = new TestContext();
+        var mgr = new DownloadManager(settings, ui);
         mgr.EngineOptionsOverride = () => new EngineOptions { Connections = 2, RetryDelayScale = 0.05 };
         var finished = new List<string>();
         mgr.QueueFinished += id => { lock (finished) finished.Add(id); };
-        DownloadItem item, waiting;
-        lock (mgr)
-        {
-            item = mgr.Add(new AddRequest { Url = $"{_srv.Base}/file/{24L * 1024 * 1024}?mode=slow", StartNow = false, QueueId = "q2" });
-            waiting = mgr.Add(new AddRequest { Url = $"{_srv.Base}/file/{1024L * 1024}?mode=slow", StartNow = false, QueueId = "q2" });
-            mgr.StartQueue("q2");
-        }
+        DownloadItem Add(long size) => ui.Do(() => mgr.Add(new AddRequest { Url = $"{_srv.Base}/file/{size}?mode=slow", StartNow = false, QueueId = "q2" }));
+        var item = Add(24L * 1024 * 1024);
+        var waiting = Add(1024L * 1024);
+        ui.Do(() => mgr.StartQueue("q2"));
         for (var t = 0; t < 400 && item.DownloadedBytes < 256 * 1024; t++) await Task.Delay(25);
         Assert(item.IsActive, "first job running: " + item.Status);
-        lock (mgr)
+        ui.Do(() =>
         {
             waiting.Status = DownloadStatus.Error; // as if it had failed with a network error and waits for its retry
             waiting.RetryAt = DateTime.Now.AddSeconds(1);
             mgr.StopQueue("q2");
-        }
+        });
         for (var t = 0; t < 200 && item.IsActive; t++) await Task.Delay(25);
         Eq(DownloadStatus.Paused, item.Status, "stopped job paused");
         Eq(null, waiting.RetryAt, "retry cancelled by the stop");
@@ -1454,38 +1557,121 @@ internal static partial class Program
     {
         var settings = new AppSettings { DownloadFolder = Path.Combine(_work, "pending") };
         settings.Normalize();
-        var mgr = new DownloadManager(settings, new TestContext());
+        var ui = new TestContext();
+        var mgr = new DownloadManager(settings, ui);
         var url = $"{_srv.Base}/file/{1024 * 1024}?mode=pending";
-        DownloadItem pending;
-        lock (mgr) pending = mgr.AddPending(new AddRequest { Url = url, Cookies = [] });
+        var pending = ui.Do(() => mgr.AddPending([new AddRequest { Url = url, Cookies = [] }]).Single());
         Eq(DownloadStatus.Paused, pending.Status, "waits for the user");
         Eq(null, pending.QueueId, "in no queue (Start queue does not start it)");
         // What the browser waits for before it drops its own copy. Then it is on disk: a new manager (PDM restarted or
         // crashed) still has it.
-        Assert(await mgr.WhenSaved.WaitAsync(TimeSpan.FromSeconds(10)), "written");
+        Assert(await ui.Do(mgr.SaveAtOnce).WaitAsync(TimeSpan.FromSeconds(10)), "written");
         var again = new DownloadManager(settings, new TestContext());
         again.Load();
         Assert(again.Items.Any(i => i.Id == pending.Id), "saved before the answer");
         again.Dispose();
-        lock (mgr)
-        {
-            Eq(null, mgr.FindDuplicate(url, [pending]), "the add window does not call it a duplicate of itself");
-            Eq(pending, mgr.FindDuplicate(url), "others do see it");
-        }
+        Eq(null, ui.Do(() => mgr.FindDuplicate(url, [pending])), "the add window does not call it a duplicate of itself");
+        Eq(pending, ui.Do(() => mgr.FindDuplicate(url)), "others do see it");
         mgr.Dispose();
     }
 
     private static async Task TestListSaver()
     {
-        var saver = new ListSaver();
+        var saver = new BackgroundSaver<List<DownloadItem>>("list", Store.SaveDownloads);
         List<DownloadItem> List(int n) => [new DownloadItem { Url = "https://example.com/" + n }];
         var sw = Stopwatch.StartNew();
         Task<bool> last = Task.FromResult(false);
-        for (var i = 1; i <= 200; i++) last = saver.Save(Store.SerializeDownloads(List(i)));
+        for (var i = 1; i <= 200; i++) last = saver.Save(List(i));
         Assert(sw.ElapsedMilliseconds < 1000, $"200 saves asked for in {sw.ElapsedMilliseconds} ms");
         Assert(await last.WaitAsync(TimeSpan.FromSeconds(20)), "written");
         Eq("https://example.com/200", Store.LoadDownloads().Single().Url, "the newest state is on the disk");
-        Assert(await saver.WhenSaved, "nothing left to write");
+
+        // Something else has the file open for a moment (Windows then lets nobody replace it; elsewhere: a folder in its place).
+        IDisposable Block()
+        {
+            if (OperatingSystem.IsWindows()) return new FileStream(Store.DownloadsPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            File.Move(Store.DownloadsPath, Store.DownloadsPath + ".aside");
+            Directory.CreateDirectory(Path.Combine(Store.DownloadsPath, "x"));
+            return new Unblock();
+        }
+        var block = Block();
+        var saved = saver.Save(List(201));
+        await Task.Delay(300);
+        Assert(!saved.IsCompleted, "tries again");
+        block.Dispose();
+        Assert(await saved.WaitAsync(TimeSpan.FromSeconds(20)), "written as soon as it is free");
+        Eq("https://example.com/201", Store.LoadDownloads().Single().Url, "on the disk");
+        // For longer: says so, and works again afterwards.
+        using (Block()) Assert(!await saver.Save(List(202)).WaitAsync(TimeSpan.FromSeconds(20)), "not written, and says so");
+        Assert(await saver.Save(List(203)).WaitAsync(TimeSpan.FromSeconds(20)), "written again");
+        Eq("https://example.com/203", Store.LoadDownloads().Single().Url, "on the disk");
+
+        // The same when PDM starts and reads it: not the copy, which only knows what was there before.
+        var held = new FileStream(Store.DownloadsPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var read = Task.Run(Store.LoadDownloads);
+        await Task.Delay(300);
+        held.Dispose();
+        Eq("https://example.com/203", (await read.WaitAsync(TimeSpan.FromSeconds(20))).Single().Url, "read as soon as it is free");
+    }
+
+    private static async Task TestWindowThread()
+    {
+        // The first download that ends has the history read. Something else has the file open, for longer than a window may take.
+        static DownloadItem Ended(string name) => new() { Url = "https://example.com/" + name, FileName = name, TotalBytes = 1 };
+        var before = new History();
+        before.Clear(entries: true, stats: true);
+        before.Record(Ended("first"));
+        before.Flush();
+        var history = new History();
+        Task<HistoryData> reading;
+        using (new FileStream(History.FilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var clock = Stopwatch.StartNew();
+            history.Record(Ended("second"));
+            reading = Task.Run(history.Snapshot);
+            await Task.Delay(300);
+            Assert(!reading.IsCompleted, "the file is waited for");
+            clock.Restart();
+            history.Record(Ended("third"));
+            Assert(clock.ElapsedMilliseconds < 100, $"the window's thread waited {clock.ElapsedMilliseconds} ms for the history");
+        }
+        await reading.WaitAsync(TimeSpan.FromSeconds(20));
+        Eq("third second first", string.Join(' ', history.Snapshot().Entries.Select(e => e.FileName)), "nothing is lost");
+        Eq(3L, history.Snapshot().TotalBytes, "totals");
+        history.Clear(entries: true, stats: true);
+        history.Flush();
+
+        // The user changes a setting while a long list is being written.
+        var many = OldRecords(100_000);
+        var settings = new AppSettings { DownloadFolder = Path.Combine(_work, "window") };
+        settings.Normalize();
+        var list = Task.Run(() => Store.SaveDownloads(many));
+        Assert(await Until(() => File.Exists(Store.DownloadsPath + ".tmp"), 20), "it is being written");
+        Store.SaveSettings(settings);
+        Assert(!list.IsCompleted, "the settings waited for the list");
+        await list;
+        Eq(many.Count, Store.LoadDownloads().Count, "the list");
+        Store.SaveDownloads([]);
+        File.Delete(Store.SettingsPath);
+
+        // The window's thread is busy with something else while a download runs.
+        var ui = new TestContext();
+        using var mgr = new DownloadManager(settings, ui) { EngineOptionsOverride = () => new EngineOptions { Connections = 2 } };
+        var item = ui.Do(() => mgr.Add(new AddRequest { Url = $"{_srv.Base}/file/3000000/busy.bin?mode=crawl" }));
+        Assert(await Until(() => ui.Do(() => item.DownloadedBytes) > 0, 20), "it runs");
+        ui.Do(() => mgr.LongestWait = TimeSpan.Zero);
+        ui.Do(() => Thread.Sleep(1500));
+        Assert(await Until(() => ui.Do(() => mgr.LongestWait) > TimeSpan.FromMilliseconds(900), 5), $"noticed: {ui.Do(() => mgr.LongestWait).TotalMilliseconds} ms");
+        ui.Do(() => mgr.Remove(item, deleteFile: false));
+    }
+
+    private sealed class Unblock : IDisposable
+    {
+        public void Dispose()
+        {
+            Directory.Delete(Store.DownloadsPath, recursive: true);
+            File.Move(Store.DownloadsPath + ".aside", Store.DownloadsPath);
+        }
     }
 
     private static async Task TestHeaderTimeout()
@@ -1831,25 +2017,38 @@ internal static partial class Program
         var settings = new AppSettings { DownloadFolder = Path.Combine(_work, "file work") };
         settings.Normalize();
         Assert(settings.GentleOnPc, "on unless switched off");
-        using var mgr = new DownloadManager(settings, new TestContext());
+        var ui = new TestContext();
+        using var mgr = new DownloadManager(settings, ui);
         Assert(mgr is { IsBusy: false, HasFileWork: false } && !GentleMode.IsOn, "nothing to do");
-        var archive = mgr.StartFileWork();
-        var conversion = mgr.StartFileWork();
+        var archive = ui.Do(mgr.StartFileWork);
+        var conversion = ui.Do(mgr.StartFileWork);
         Assert(mgr is { IsBusy: true, HasFileWork: true, ActiveCount: 0 } && GentleMode.IsOn, "both run");
         if (OperatingSystem.IsWindows())
         {
             using var tool = WaitingProgram();
             Eq(ProcessPriorityClass.BelowNormal, tool.PriorityClass, "a tool's priority");
             await EndAsync(tool);
+            // As high as the threads of ordinary programs (8): the window reacts although PDM's other work steps back.
+            Eq((8, 6), (BasePriority(ui.Do(GetCurrentThreadId)), BasePriority(GetCurrentThreadId())), "the window's thread, another one");
         }
-        archive.Dispose();
-        archive.Dispose();
+        ui.Do(archive.Dispose);
+        ui.Do(archive.Dispose);
         Assert(mgr.IsBusy && GentleMode.IsOn, "the conversion still runs");
-        conversion.Dispose();
+        ui.Do(conversion.Dispose);
         Assert(mgr is { IsBusy: false, HasFileWork: false } && !GentleMode.IsOn, "done");
+        if (OperatingSystem.IsWindows()) Eq(8, BasePriority(ui.Do(GetCurrentThreadId)), "the window's thread afterwards");
         settings.GentleOnPc = false;
         using (mgr.StartFileWork()) Assert(mgr.IsBusy && !GentleMode.IsOn, "switched off in the settings");
     }
+
+    private static int BasePriority(uint thread)
+    {
+        using var me = Process.GetCurrentProcess();
+        return me.Threads.Cast<ProcessThread>().First(t => t.Id == thread).BasePriority;
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
 
     /// <summary>A program that runs until <see cref="EndAsync"/>: the system's "sort", which waits for the end of its input.</summary>
     private static Process WaitingProgram(string? copy = null)

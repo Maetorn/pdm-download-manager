@@ -192,12 +192,7 @@ internal static partial class Program
         var context = new TestContext();
         using var mgr = new DownloadManager(settings, context);
         mgr.EngineOptionsOverride = () => new EngineOptions { Connections = 4, RetryDelayScale = 0.05 };
-        T Ui<T>(Func<T> act)
-        {
-            var done = new TaskCompletionSource<T>();
-            context.Post(_ => { try { done.SetResult(act()); } catch (Exception ex) { done.SetException(ex); } }, null);
-            return done.Task.WaitAsync(Soon).GetAwaiter().GetResult();
-        }
+        T Ui<T>(Func<T> act) => context.Do(act);
         DownloadItem Add(string url, string? browser = FakeBrowser.Opera, bool start = true) => Ui(() => mgr.Add(new AddRequest { Url = url, BrowserId = browser, StartNow = start }));
         bool Wants(string browser = FakeBrowser.Opera) => Ui(() => mgr.WantsBrowser(browser));
         Task<bool> Reaches(DownloadItem item, DownloadStatus status) => Until(() => item.Status == status, 30);
@@ -321,12 +316,7 @@ internal static partial class Program
         var context = new TestContext();
         using var mgr = new DownloadManager(settings, context);
         mgr.EngineOptionsOverride = () => new EngineOptions { Connections = 4, RetryDelayScale = 0.05 };
-        void Ui(Action act)
-        {
-            var done = new TaskCompletionSource();
-            context.Post(_ => { try { act(); done.SetResult(); } catch (Exception ex) { done.SetException(ex); } }, null);
-            done.Task.WaitAsync(Soon).GetAwaiter().GetResult();
-        }
+        void Ui(Action act) => context.Do(act);
         DownloadItem Add(string path)
         {
             DownloadItem? item = null;
@@ -377,7 +367,7 @@ internal static partial class Program
         Ui(() => mgr.SetBrowserOnly(item, true));
         await Task.Delay(200);
         Eq(DownloadStatus.Completed, item.Status, "a finished file stays as it is");
-        Ui(() => mgr.Restart(item));
+        Ui(() => mgr.Restart([item]));
         Assert(await Until(() => item is { Status: DownloadStatus.Completed, TotalBytes: 70000 }, 20), "the file: " + item.Status + " " + item.Error);
         Assert(!item.ByBrowser, "the browser has done its part");
 
@@ -398,7 +388,7 @@ internal static partial class Program
         Assert(await Until(() => mgr.Browsers.IsEmpty), "closed");
         var before = Add("/file/70001?mode=slow");
         Assert(await Reaches(before, DownloadStatus.Completed), "others do not need it");
-        Ui(() => { mgr.SetBrowserOnly(before, true); mgr.Restart(before); });
+        Ui(() => { mgr.SetBrowserOnly(before, true); mgr.Restart([before]); });
         Assert(await Until(() => before.StatusDetail == "browser"), "waits: " + before.Status);
         // … until the user takes the choice back.
         Ui(() => mgr.SetBrowserOnly(before, false));

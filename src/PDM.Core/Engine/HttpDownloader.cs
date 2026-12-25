@@ -102,6 +102,8 @@ public sealed class EngineOptions
     public int BufferSize { get; set; } = 1024 * 1024;
     /// <summary>Test hook: delay multiplier for retries (1 = normal).</summary>
     public double RetryDelayScale { get; set; } = 1.0;
+    /// <summary>Test hook: runs while <see cref="HttpDownloader.Checkpoint"/> forces the file to the disk (seconds on a busy one).</summary>
+    public Action? WhileFlushing { get; set; }
     /// <summary>
     /// Largest byte range asked for in one request (0 = a whole segment at once). Some servers (YouTube) slow down
     /// big ranges, so each connection then walks its segment in pieces of this size, back to back.
@@ -165,11 +167,12 @@ public sealed class HttpDownloader
     private long _flushedBytes = -1;
     private DownloadOutcome? _fatal;
 
-    /// <summary>Called once for a fresh download with the probe result; returns the temp file path to write.</summary>
+    /// <summary>Called for every start from zero, before the file is created (also when an earlier one could not be continued);
+    /// returns the path to write to. Without it <see cref="DownloadJob.TempPath"/> is written anew.</summary>
     public Func<ProbeInfo, string>? ResolveTempPath { get; set; }
 
-    /// <summary>Called when the probe result is known (fresh or resumed).</summary>
-    public Action<ProbeInfo>? Probed { get; set; }
+    /// <summary>Called when the server's answer is known; true: the download starts from zero, earlier progress is void.</summary>
+    public Action<ProbeInfo, bool>? Probed { get; set; }
 
     /// <summary>One-time notices ("changed": the server's file is another one now). Raised from worker threads.</summary>
     public Action<string>? Status { get; set; }
@@ -221,16 +224,40 @@ public sealed class HttpDownloader
     /// Forces what was written to the disk and returns how far each segment is. The snapshot is taken before flushing, so
     /// saved progress never claims more than is on disk. Slow on a busy disk: never call it on the UI thread.
     /// </summary>
-    public List<SegmentState> Checkpoint()
+    /// <param name="gently">False: somebody waits for it.</param>
+    public List<SegmentState> Checkpoint(bool gently = true)
     {
         var snap = SnapshotSegments();
-        var f = _file;
         var bytes = snap.Sum(s => s.Position - s.Start);
-        if (f == null || bytes == _flushedBytes) return snap; // nothing new since the last time
-        GentleMode.RunInBackground(() => { try { NativeFile.Flush(f); } catch { } });
-        _flushedBytes = bytes;
+        lock (_flushing)
+        {
+            if (_file is not { } file || _discarded || bytes == _flushedBytes) return snap; // nothing new since the last time
+            void Write()
+            {
+                try
+                {
+                    _options.WhileFlushing?.Invoke();
+                    NativeFile.Flush(file);
+                }
+                catch { }
+            }
+            if (gently) GentleMode.RunInBackground(Write);
+            else Write();
+            _flushedBytes = bytes;
+        }
         return snap;
     }
+
+    /// <summary>
+    /// Held while a checkpoint forces the file to the disk, and to close it. Windows closes a file only when that has ended, however
+    /// long the disk takes, and until then a finished download could not get its final name.
+    /// </summary>
+    private readonly object _flushing = new();
+
+    /// <summary>The unfinished file is about to be deleted: nothing of it has to get to the disk any more (on a busy one that takes seconds).</summary>
+    public void Discard() => _discarded = true;
+
+    private volatile bool _discarded;
 
     /// <summary>Waits before the next attempt; <see cref="IsRetrying"/> tells the UI.</summary>
     private async Task WaitToRetryAsync(TimeSpan delay, CancellationToken ct)
@@ -240,12 +267,19 @@ public sealed class HttpDownloader
         finally { Interlocked.Decrement(ref _waitingToRetry); }
     }
 
-    /// <summary>Settings of the open partial file: gaps allowed (fast far-away writes), low disk priority.</summary>
-    private void PrepareFile(SafeFileHandle file)
+    /// <summary>
+    /// The open partial file gets its full length, may have gaps (fast far-away writes) and a low disk priority. A busy disk can
+    /// take seconds for this: never under the lock, which the window's thread needs to show the progress.
+    /// </summary>
+    private void PrepareFile(SafeFileHandle file, long length)
     {
+        var began = Stopwatch.GetTimestamp();
         var gaps = NativeFile.TrySetSparse(file, true);
         _closePieces = _options.KeepWritesClose ?? (OperatingSystem.IsWindows() && !gaps);
         GentleMode.ApplyTo(file);
+        if (RandomAccess.GetLength(file) != length) RandomAccess.SetLength(file, length);
+        var took = Stopwatch.GetElapsedTime(began).TotalSeconds;
+        if (took > 0.5) Log.Info($"Busy disk: preparing a file took {took:0.0} s");
     }
 
     /// <summary>PDM's own connection; with a route, the browser can take its place.</summary>
@@ -447,9 +481,14 @@ public sealed class HttpDownloader
         }
         finally
         {
-            try { if (_file != null) NativeFile.Flush(_file); } catch { }
-            _file?.Dispose();
-            _file = null;
+            // What a stopped download has must be on the disk before the list says so. (A finished one has been written already;
+            // forcing it out a second time only keeps the disk busy.)
+            try { if (_file != null && !_finished && !_discarded) NativeFile.Flush(_file); } catch { }
+            lock (_flushing)
+            {
+                _file?.Dispose();
+                _file = null;
+            }
             _client?.Dispose();
             _client = null;
         }
@@ -477,6 +516,8 @@ public sealed class HttpDownloader
         try { await Task.WhenAll(tasks).ConfigureAwait(false); } catch { }
     }
 
+    private bool _finished;
+
     private DownloadOutcome Finish()
     {
         if (_file == null) return DownloadOutcome.Fail(DownloadErrorKind.Unknown, 0, "no file");
@@ -499,6 +540,7 @@ public sealed class HttpDownloader
         // The file has no gaps left: make it an ordinary file again. Windows refuses to mount an .iso or .vhd that is
         // still marked "sparse".
         NativeFile.TrySetSparse(_file, false);
+        _finished = true;
         return DownloadOutcome.Done;
     }
 
@@ -546,13 +588,12 @@ public sealed class HttpDownloader
                 }
                 _requestUrl = info.FinalUrl;
                 _job.FinalUrl = info.FinalUrl;
-                Probed?.Invoke(info);
+                Probed?.Invoke(info, false);
             }
         }
 
         _file = File.OpenHandle(_job.TempPath!, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, FileOptions.Asynchronous);
-        PrepareFile(_file);
-        if (RandomAccess.GetLength(_file) != _job.TotalBytes) RandomAccess.SetLength(_file, _job.TotalBytes);
+        PrepareFile(_file, _job.TotalBytes);
 
         lock (_lock)
         {
@@ -677,16 +718,11 @@ public sealed class HttpDownloader
             _expectsFile |= !info.IsPage;
             _requestUrl = info.FinalUrl;
             _job.FinalUrl = info.FinalUrl;
-            Probed?.Invoke(info);
+            Probed?.Invoke(info, true);
+            _job.TempPath = ResolveTempPath?.Invoke(info) ?? _job.TempPath ?? throw new InvalidOperationException("No target path.");
 
-            var path = _job.TempPath;
-            if (string.IsNullOrEmpty(path))
-            {
-                path = ResolveTempPath?.Invoke(info) ?? throw new InvalidOperationException("No target path.");
-                _job.TempPath = path;
-            }
-
-            _file = File.OpenHandle(path, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, FileOptions.Asynchronous);
+            _file = File.OpenHandle(_job.TempPath, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, FileOptions.Asynchronous);
+            if (info.TotalBytes > 0) PrepareFile(_file, info.TotalBytes);
             Seg first;
             lock (_lock)
             {
@@ -699,8 +735,6 @@ public sealed class HttpDownloader
                 _segs.Clear();
                 if (_total > 0)
                 {
-                    PrepareFile(_file);
-                    RandomAccess.SetLength(_file, _total);
                     first = new Seg { Start = 0, End = _total - 1, Pos = 0 };
                     _segs.Add(first);
                     if (_rangesOk && _closePieces) CutPiece(first);

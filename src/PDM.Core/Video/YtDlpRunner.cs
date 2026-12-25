@@ -503,9 +503,7 @@ public sealed partial class YtDlpRunner
                 var relative = Path.GetRelativePath(OutDir, file); // inside OutDir by construction (it was enumerated there)
                 var dir = Path.GetFullPath(Path.Combine(_folder, Path.GetDirectoryName(relative) ?? ""));
                 Directory.CreateDirectory(dir);
-                var target = Path.Combine(dir, FileNames.MakeUnique(dir, FinalName(Path.GetFileName(relative))));
-                File.Move(file, target);
-                moved[file] = target;
+                moved[file] = FileNames.MoveUnique(file, dir, FinalName(Path.GetFileName(relative)));
             }
             string Remap(string p) => moved.TryGetValue(p, out var t) ? t : p;
             var paths = OutputPaths.Select(Remap).ToList();

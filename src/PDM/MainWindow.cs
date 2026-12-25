@@ -70,7 +70,11 @@ internal sealed partial class MainWindow : PdmWindow
         tools.Children.Add(Ui.ToolButton("", Loc.T("Pause"), (_, _) => ForSelected(i => _m.Pause(i))));
         tools.Children.Add(Ui.ToolButton("", Loc.T("StopAll"), (_, _) => _m.PauseAll()));
         tools.Children.Add(Ui.ToolButton("", Loc.T("Delete"), (_, _) => DeleteSelected()));
-        tools.Children.Add(Ui.ToolButton("", Loc.T("DeleteCompleted"), (_, _) => _m.ClearCompleted()));
+        tools.Children.Add(Ui.ToolButton("", Loc.T("DeleteCompleted"), (_, _) =>
+        {
+            DropLargeSelection();
+            _m.ClearCompleted();
+        }));
         tools.Children.Add(Separator());
         tools.Children.Add(Ui.ToolButton("", Loc.T("StartQueue"), (s, _) => PickQueue((Button)s, id => _m.StartQueue(id))));
         tools.Children.Add(Ui.ToolButton("", Loc.T("StopQueue"), (s, _) => PickQueue((Button)s, id => _m.StopQueue(id))));
@@ -342,7 +346,7 @@ internal sealed partial class MainWindow : PdmWindow
         cm.Items.Add(new System.Windows.Controls.Separator());
         Item("Resume", () => ForSelected(i => _m.Resume(i)));
         Item("Pause", () => ForSelected(i => _m.Pause(i)));
-        Item("Restart", () => ForSelected(i => _m.Restart(i)));
+        Item("Restart", () => _m.Restart(Selected()));
         Item("RefreshUrl", RefreshSelectedUrl);
         Item("CopyUrl", CopyUrl);
         Item("ItemSpeedLimit", SetItemSpeedLimit);
@@ -460,7 +464,7 @@ internal sealed partial class MainWindow : PdmWindow
         var limit = _app.Settings.SpeedLimitKBps > 0 ? Loc.F("StatusBarLimit", Ui.Size(_app.Settings.SpeedLimitKBps * 1024L)) : Loc.T("NoLimit");
         _browserOk ??= Core.Ipc.NativeHostRegistration.IsRegistered(); // registry + file check: once, not every second
         _statusRight.Text = limit + "   ·   " + (_browserOk == true ? Loc.T("BrowserOk") : Loc.T("BrowserMissing"));
-        Title = _m.ActiveCount > 0 ? $"{speed} — {Loc.T("AppTitle")}" : Loc.T("AppTitle");
+        Title = _m.ActiveCount > 0 && speed.Length > 0 ? $"{speed} — {Loc.T("AppTitle")}" : Loc.T("AppTitle");
     }
 
     private bool? _browserOk;
@@ -810,8 +814,14 @@ internal sealed partial class MainWindow : PdmWindow
         sp.Children.Add(Ui.Buttons(Ui.Button(Loc.T("Delete"), (_, _) => w.DialogResult = true, isDefault: true), Ui.Button(Loc.T("Cancel"), isCancel: true)));
         w.Content = sp;
         if (w.ShowDialog() != true) return;
-        var deleteFiles = files.IsChecked == true;
-        foreach (var i in sel) _m.Remove(i, deleteFiles);
+        DropLargeSelection();
+        _m.Remove(sel, deleteFiles: files.IsChecked == true);
+    }
+
+    /// <summary>Before many entries leave the list: after each of them the grid goes through everything that is still selected.</summary>
+    private void DropLargeSelection()
+    {
+        if (_grid.SelectedItems.Count > 1) _grid.UnselectAll();
     }
 
     private void RefreshSelectedUrl()
@@ -860,7 +870,9 @@ internal sealed partial class MainWindow : PdmWindow
         }
         else
         {
-            _ = _app.ExitAsync(ask: true);
+            // Not from in here: while the question about running downloads is open, this window would count as closing, and
+            // an update or the setup could not end PDM.
+            Dispatcher.BeginInvoke(() => _ = _app.ExitAsync(ask: true));
         }
     }
 }

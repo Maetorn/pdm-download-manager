@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace PDM.Core.Models;
@@ -138,6 +139,9 @@ public sealed class AppSettings
         var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         return Path.Combine(profile, "Downloads");
     }
+
+    /// <summary>As they are now, for saving while the user may change them again.</summary>
+    public AppSettings Copy() => JsonSerializer.Deserialize(JsonSerializer.SerializeToUtf8Bytes(this, PdmJson.Default.AppSettings), PdmJson.Default.AppSettings)!;
 
     public void Normalize()
     {

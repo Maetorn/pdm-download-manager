@@ -149,6 +149,13 @@ internal sealed class AddDownloadWindow : PdmWindow
         };
     }
 
+    /// <summary>Closes because the browser goes on with the download itself: this is not the user's Cancel.</summary>
+    public void GiveBack()
+    {
+        _submitted = true;
+        Close();
+    }
+
     private void BuildSingle(StackPanel root)
     {
         _url.Text = _template.Url;
@@ -182,6 +189,7 @@ internal sealed class AddDownloadWindow : PdmWindow
 
     private void BuildBatch(StackPanel root)
     {
+        var known = _app.Manager.Duplicates(_pending);
         foreach (var r in _batch!)
         {
             var name = r.FileName ?? FileNames.Sanitize(FileNames.FromUrl(r.Url));
@@ -193,7 +201,7 @@ internal sealed class AddDownloadWindow : PdmWindow
                 ToolTip = FileNames.Redact(r.Url),
                 Margin = new Thickness(2),
             };
-            if (_app.Manager.FindDuplicate(r.Url, _pending) is { } dup)
+            if (known(r.Url) is { } dup)
             {
                 // Already in the list: left unticked, marked.
                 cb.IsChecked = false;
@@ -486,8 +494,8 @@ internal sealed class AddDownloadWindow : PdmWindow
                     r.Connections = connections;
                     r.StartNow = startNow;
                     r.QueueId = SelectedQueue();
-                    _app.Manager.Add(r);
                 }
+                _app.Manager.AddAll(chosen);
             }
             else
             {
@@ -552,7 +560,8 @@ internal sealed class AddDownloadWindow : PdmWindow
 
     private void DropPending()
     {
-        foreach (var p in _pending)
-            if (_app.Manager.Items.Contains(p) && !p.IsActive && p.Status != DownloadStatus.Completed) _app.Manager.Remove(p, deleteFile: false);
+        // Not what the user has started from the list meanwhile.
+        var waiting = _pending.Where(p => !p.IsActive && p.Status != DownloadStatus.Completed).ToList();
+        if (waiting.Count > 0) _app.Manager.Remove(waiting, deleteFiles: false);
     }
 }

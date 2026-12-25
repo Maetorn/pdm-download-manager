@@ -16,6 +16,8 @@ jobs:
   tour:
     runs-on: windows-latest
     timeout-minutes: 40
+    # GitHub sends an e-mail for every failed run. On a work branch a failed job is only marked as failed, for the one who works there.
+    continue-on-error: ${{ github.ref != 'refs/heads/main' }}
     permissions:
       contents: write # only to push the screenshots branch below
     steps:

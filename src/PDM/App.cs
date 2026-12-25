@@ -64,7 +64,12 @@ internal sealed class PdmApp : Application
             Log.Error("UI error", ex.Exception);
             ex.Handled = true;
         };
-        AppDomain.CurrentDomain.UnhandledException += (_, ex) => Log.Error("Fatal", ex.ExceptionObject as Exception);
+        AppDomain.CurrentDomain.UnhandledException += (_, ex) =>
+        {
+            Log.Error("Fatal", ex.ExceptionObject as Exception);
+            Log.Flush(); // this is the end
+        };
+        Standstills.Note(Dispatcher);
         TaskScheduler.UnobservedTaskException += (_, ex) => { Log.Error("Unobserved task", ex.Exception); ex.SetObserved(); };
 
         try { File.Delete(ClosedByUserFlag); } catch { } // started: the bridge may reach PDM again
@@ -147,7 +152,7 @@ internal sealed class PdmApp : Application
             case PingMessage { Client: null }:
                 return BridgeProtocol.Ok();
             case PingMessage p:
-                return await OnUiAsync(() => true, 0, p.Client);
+                return await OnUiAsync(() => Task.FromResult(true), 0, p.Client);
             case RelayMessage when Settings.BrowserRoute == BrowserRoute.Never:
                 return BridgeProtocol.Error("relay");
             case RelayMessage r:
@@ -160,14 +165,14 @@ internal sealed class PdmApp : Application
                 _ = Dispatcher.BeginInvoke(() => HandleArgs(a.Args, fromStart: false));
                 return BridgeProtocol.Ok();
             // The extension cancels the browser's own download when PDM says ok, so ok is only sent once PDM really
-            // has it (added to the list, or its window is open). Anything else answers an error and the browser keeps it.
+            // has it (in the list on the disk). Anything else answers an error and the browser keeps it.
             case DownloadMessage d:
-                return await OnUiAsync(() => HandleDownloads(d), d.Items.Count, d.Items[0].BrowserId, saved: true);
+                return await OnUiAsync(() => HandleDownloadsAsync(d), d.Items.Count, d.Items[0].BrowserId);
             case VideoMessage v:
                 return await OnUiAsync(() =>
                 {
                     new VideoWindow(this, v).ShowAndActivate();
-                    return true;
+                    return Task.FromResult(true);
                 }, 1, v.BrowserId);
             case UpdateExtensionMessage { Firefox: true }:
                 _ = Dispatcher.BeginInvoke(() => InstallFirefoxExtension(quiet: true));
@@ -178,22 +183,13 @@ internal sealed class PdmApp : Application
     }
 
     /// <summary>Runs <paramref name="act"/> on the UI thread and answers with ok if it succeeded, else with an error.
-    /// <paramref name="client"/>: the browser that asks; the answer also says whether PDM needs a connection to it.
-    /// <paramref name="saved"/>: only answers once the download list is on the disk (without holding up the window).</summary>
-    private async Task<byte[]> OnUiAsync(Func<bool> act, int accepted, string? client, bool saved = false)
+    /// <paramref name="client"/>: the browser that asks; the answer also says whether PDM needs a connection to it.</summary>
+    private async Task<byte[]> OnUiAsync(Func<Task<bool>> act, int accepted, string? client)
     {
         try
         {
-            var relay = false;
-            var done = await Dispatcher.InvokeAsync(() =>
-            {
-                if (!act()) return false;
-                relay = Manager.WantsBrowser(client);
-                return true;
-            });
-            if (!done) return BridgeProtocol.Error("app");
-            if (saved) await Manager.WhenSaved.ConfigureAwait(false);
-            return BridgeProtocol.Ok(accepted, relay);
+            return await Dispatcher.InvokeAsync(async () =>
+                !_exiting && await act() ? BridgeProtocol.Ok(accepted, Manager.WantsBrowser(client)) : BridgeProtocol.Error("app")).Task.Unwrap();
         }
         catch (Exception ex)
         {
@@ -225,42 +221,45 @@ internal sealed class PdmApp : Application
     private bool LinkDeclined(string url) =>
         _cancelled.TryGetValue(LinkKey(url), out var c) && c.Cancels >= CancelsBeforeDeclining && DateTime.UtcNow - c.At < CancelMemory;
 
-    /// <summary>True when PDM took the download(s): in the list (and shown in its add window when asked).</summary>
-    private bool HandleDownloads(DownloadMessage m)
+    /// <summary>True when PDM has the download(s): in the list on the disk (and shown in its add window when asked).</summary>
+    private async Task<bool> HandleDownloadsAsync(DownloadMessage m)
     {
+        var ask = m.Interactive || m.Items.Count > 1 || Settings.ShowDialogForBrowserDownloads;
+        if (ask && !m.Interactive && LinkDeclined(m.Items[0].Url)) // "Download with PDM" always opens the window
+        {
+            Log.Info("Browser download left to the browser: cancelled twice in PDM");
+            return false; // not taken: the extension keeps the download in the browser
+        }
+        List<DownloadItem> items = [];
+        AddDownloadWindow? window = null;
         try
         {
-            if (m.Items.Count == 1)
+            if (ask)
             {
-                var req = m.Items[0];
-                if ((m.Interactive || Settings.ShowDialogForBrowserDownloads) && LinkDeclined(req.Url))
-                {
-                    Log.Info("Browser download left to the browser: cancelled twice in PDM");
-                    return false; // not taken: the extension keeps the download in the browser
-                }
-                if (m.Interactive || Settings.ShowDialogForBrowserDownloads)
-                {
-                    // Saved before the browser hears "ok" (it then cancels its own copy): nothing is lost even if PDM
-                    // closes while the window is open. The window replaces it on Download and removes it on Cancel.
-                    new AddDownloadWindow(this, req, [Manager.AddPending(req)]).ShowAndActivate();
-                }
-                else
-                {
-                    req.Folder ??= Settings.DownloadFolder;
-                    ShowProgress(Manager.Add(req));
-                }
+                // In the list before the browser hears "ok" (it then cancels its own copy): nothing is lost even if PDM
+                // closes while the window is open. The window replaces them on Download and removes them on Cancel.
+                items = Manager.AddPending(m.Items);
+                window = m.Items.Count == 1 ? new AddDownloadWindow(this, m.Items[0], items) : new AddDownloadWindow(this, m.Items, items);
+                window.ShowAndActivate();
             }
             else
             {
-                new AddDownloadWindow(this, m.Items, m.Items.Select(Manager.AddPending).ToList()).ShowAndActivate();
+                m.Items[0].Folder ??= Settings.DownloadFolder;
+                items = [Manager.Add(m.Items[0])];
+                ShowProgress(items[0]);
             }
-            return true;
+            // Links the user has sent to PDM (interactive) are not downloads of the browser: it has nothing to cancel.
+            if (await Manager.SaveAtOnce() || m.Interactive || items.All(i => i.Status == DownloadStatus.Completed)) return true;
+            Tray.Balloon("PDM", Loc.T("ListNotSaved"), System.Windows.Forms.ToolTipIcon.Warning);
         }
         catch (Exception ex)
         {
             Log.Error("Could not add browser download", ex);
-            return false;
         }
+        // The browser goes on with them, so PDM does not.
+        window?.GiveBack();
+        Manager.Remove(items, deleteFiles: false);
+        return false;
     }
 
     public void HandleArgs(string[] args, bool fromStart)
@@ -468,13 +467,13 @@ internal sealed class PdmApp : Application
             return;
         }
         if (Settings.NotifyOnComplete)
-            Tray.Balloon(Loc.T("NotifyDone"), item.FileName, System.Windows.Forms.ToolTipIcon.Info, () => OpenFolder(item));
+            Tray.News(Loc.T("NotifyDone"), item.FileName, System.Windows.Forms.ToolTipIcon.Info, () => OpenFolder(item));
     }
 
     private void OnFailed(DownloadItem item)
     {
         if (Settings.NotifyOnComplete)
-            Tray.Balloon(Loc.T("NotifyFailed"), item.FileName + "\n" + Loc.ErrorText(item.Error), System.Windows.Forms.ToolTipIcon.Warning, ShowMain);
+            Tray.News(Loc.T("NotifyFailed"), item.FileName + "\n" + Loc.ErrorText(item.Error), System.Windows.Forms.ToolTipIcon.Warning, ShowMain);
     }
 
     private async void OnQueueFinished(string queueId)
@@ -530,11 +529,14 @@ internal sealed class PdmApp : Application
 
     // ---------------- settings ----------------
 
+    private readonly BackgroundSaver<AppSettings> _settingsSaver = new("settings", Store.SaveSettings);
+    private Task _settingsSaved = Task.CompletedTask;
+
     public void SaveSettings()
     {
         Settings.Normalize();
         NetConfig.Configure(Settings);
-        try { Store.SaveSettings(Settings); } catch (Exception ex) { Log.Error("Saving settings failed", ex); }
+        _settingsSaved = _settingsSaver.Save(Settings.Copy());
         Manager.ApplySettings(Settings);
         UpdateAllowedOrigins();
         SetClipboardMonitor(Settings.ClipboardMonitor);
@@ -591,9 +593,9 @@ internal sealed class PdmApp : Application
     private TimeSpan _loadCpu;
 
     /// <summary>
-    /// While something downloads, one line every 30 s in the log: how much CPU PDM itself used, its memory and its speed.
-    /// If the PC feels slow during downloads, the log shows whether PDM is the one using the CPU (it normally is a few
-    /// percent) or whether the load is elsewhere (disk, antivirus, network).
+    /// While something downloads, one line every 30 s in the log: how much CPU PDM itself used, its memory, its speed and how
+    /// long its window needed at most to react. If the PC feels slow during downloads, the log shows whether PDM is the one
+    /// using the CPU (it normally is a few percent) or whether the load is elsewhere (disk, antivirus, network).
     /// </summary>
     private void LogLoad()
     {
@@ -607,10 +609,13 @@ internal sealed class PdmApp : Application
             if (_loadSince is { } since)
             {
                 var share = (cpu - _loadCpu).TotalSeconds / (now - since).TotalSeconds / Environment.ProcessorCount * 100;
-                Log.Info($"Load: PDM CPU {share:0.0}% of the PC, memory {me.WorkingSet64 / (1024 * 1024)} MB, threads {me.Threads.Count}, " +
+                static long MB(long bytes) => bytes / (1024 * 1024);
+                Log.Info($"Load: PDM CPU {share:0.0}% of the PC, memory {MB(me.WorkingSet64)} MB (its own {MB(me.PrivateMemorySize64)} MB, .NET's part " +
+                         $"{MB(GC.GetGCMemoryInfo(GCKind.Any).TotalCommittedBytes)} MB), window reacted within {Manager.LongestWait.TotalMilliseconds:0} ms, threads {me.Threads.Count}, " +
                          $"downloads {Manager.ActiveCount}, speed {Ui.Speed(Manager.TotalSpeed)}, low priority {(GentleMode.IsOn ? "on" : "off")}");
             }
             (_loadSince, _loadCpu) = (now, cpu);
+            Manager.LongestWait = TimeSpan.Zero;
         }
         catch { }
     }
@@ -738,6 +743,8 @@ internal sealed class PdmApp : Application
     // ---------------- archives ----------------
 
     private readonly HashSet<string> _extracting = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Many archives that arrive together are unpacked two at a time: more would only keep the disk busy.</summary>
+    private readonly SemaphoreSlim _extractTurns = new(2);
 
     /// <summary>Extracts a finished archive next to itself; the balloon opens the new folder.</summary>
     public async Task ExtractAsync(DownloadItem item, bool automatic)
@@ -745,12 +752,13 @@ internal sealed class PdmApp : Application
         var path = item.FullPath;
         if (string.IsNullOrEmpty(path) || !File.Exists(path) || !_extracting.Add(path)) return;
         using var work = Manager.StartFileWork();
+        await _extractTurns.WaitAsync();
         try
         {
             var folder = await Archives.ExtractAsync(path);
             Log.Info("Extracted " + item.FileName);
             if (automatic && Settings.DeleteArchiveAfterExtract && RecycleBin.Send(path)) Log.Info("Archive moved to the Recycle Bin");
-            Tray.Balloon(Loc.T("Extracted"), Path.GetFileName(folder), System.Windows.Forms.ToolTipIcon.Info, () => OpenPath(folder));
+            Tray.News(Loc.T("Extracted"), Path.GetFileName(folder), System.Windows.Forms.ToolTipIcon.Info, () => OpenPath(folder));
         }
         catch (Exception ex)
         {
@@ -758,9 +766,13 @@ internal sealed class PdmApp : Application
             var reason = DiskSpace.IsDiskFull(ex) ? Loc.ErrorText("diskfull")
                 : ex is NotSupportedException ? Loc.T("ExtractNoTar")
                 : Loc.T("ExtractBad");
-            Tray.Balloon(Loc.T("ExtractFailed"), item.FileName + "\n" + reason, System.Windows.Forms.ToolTipIcon.Warning);
+            Tray.News(Loc.T("ExtractFailed"), item.FileName + "\n" + reason, System.Windows.Forms.ToolTipIcon.Warning);
         }
-        finally { _extracting.Remove(path); }
+        finally
+        {
+            _extracting.Remove(path);
+            _extractTurns.Release();
+        }
     }
 
     /// <summary>Opens a file from the history (same executable warning as the list).</summary>
@@ -809,29 +821,61 @@ internal sealed class PdmApp : Application
 
     public async Task ExitAsync(bool ask, bool? byUser = null)
     {
-        if (_exiting) return;
+        if (_exiting || ask && _asking) return;
         var active = Manager.ActiveCount;
-        if (ask && active > 0 && !Ui.Confirm(PdmWindow.VisibleOwner(), Loc.F("ExitWhileActive", active), "PDM")) return;
+        if (ask && active > 0)
+        {
+            _asking = true;
+            try { if (!Ui.Confirm(PdmWindow.VisibleOwner(), Loc.F("ExitWhileActive", active), "PDM")) return; }
+            finally { _asking = false; }
+            if (_exiting) return; // an update or the setup has ended PDM while the question was open
+        }
         if (byUser ?? ask)
         {
             try { Directory.CreateDirectory(AppPaths.HostDir); File.WriteAllText(ClosedByUserFlag, DateTime.Now.ToString("o")); } catch { }
         }
         _exiting = true;
         Log.Info("Exiting");
+        EndForSure(TimeSpan.FromSeconds(ask ? 60 : 12)); // setup waits 15 seconds, the updater 30
         _scheduleTimer?.Stop();
         SetClipboardMonitor(false);
+        var clock = Stopwatch.StartNew();
         try { await Manager.ShutdownAsync(); } catch (Exception ex) { Log.Error("Shutdown", ex); }
+        await _settingsSaved;
         Manager.Dispose();
         _pipe?.Dispose();
+        var saved = clock.Elapsed.TotalSeconds;
         Tray.Dispose();
+        if (clock.Elapsed.TotalSeconds > 1)
+            Log.Info($"Ending took {clock.Elapsed.TotalSeconds:0.0} s: saving everything {saved:0.0} s, taking the icon from the taskbar {clock.Elapsed.TotalSeconds - saved:0.0} s");
         Main.AllowClose = true;
         Shutdown();
     }
+
+    private bool _asking;
+
+    /// <summary>
+    /// A PDM that is still there without its window could neither be started again nor updated. Normally it has long saved
+    /// everything and ended when this time is up.
+    /// </summary>
+    private static void EndForSure(TimeSpan limit) => new Thread(() =>
+    {
+        Thread.Sleep(limit);
+        Log.Error("Still running after the exit");
+        Log.Flush();
+        Process.GetCurrentProcess().Kill();
+    }) { IsBackground = true }.Start();
 
     protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
     {
         // Windows is logging off: save progress so downloads resume next time.
         try { Manager.SaveNow(); } catch { }
+        _settingsSaved.Wait(TimeSpan.FromSeconds(3));
+        Log.Info("Windows is ending the session");
+        Log.Flush();
+        // WPF closes PDM now: no question about running downloads in the way of Windows.
+        _exiting = true;
+        if (Main is { } main) main.AllowClose = true;
         base.OnSessionEnding(e);
     }
 }
