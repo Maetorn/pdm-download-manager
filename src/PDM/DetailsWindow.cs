@@ -18,7 +18,7 @@ internal sealed class DetailsWindow : PdmWindow
     private readonly PdmApp _app;
     private readonly DownloadItem _item;
     private readonly SegmentBar _segments = new() { Height = 22 };
-    private readonly TextBlock _status = new();
+    private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock _downloaded = new();
     private readonly TextBlock _speed = new();
     private readonly TextBlock _eta = new();
@@ -117,7 +117,7 @@ internal sealed class DetailsWindow : PdmWindow
     {
         var i = _item;
         if (WindowState == WindowState.Minimized) return;
-        _status.Text = i.Status == DownloadStatus.Error ? Loc.ErrorText(i.Error) : Loc.StatusText(i.Status) + (i.ActiveConnections > 0 ? $" ({i.ActiveConnections})" : "");
+        _status.Text = Loc.StatusText(i, full: true);
         _downloaded.Text = i.TotalBytes > 0 ? $"{Ui.Size(i.DownloadedBytes)} / {Ui.Size(i.TotalBytes)}  ({i.Progress:0.0} %)" : Ui.Size(i.DownloadedBytes);
         _speed.Text = Ui.Speed(i.Speed);
         _eta.Text = Ui.Eta(i.Eta);

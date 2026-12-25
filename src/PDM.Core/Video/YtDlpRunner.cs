@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using PDM.Core.Engine;
 using PDM.Core.Models;
+using PDM.Core.Relay;
 using PDM.Core.Security;
 
 namespace PDM.Core.Video;
@@ -65,6 +66,13 @@ public sealed partial class YtDlpRunner
     /// <summary>The browser's name for itself. Only sent when a stream found by the browser is fetched: some servers hand
     /// a stream only to the program that asked for it first. For pages yt-dlp chooses its own.</summary>
     public string? UserAgent { get; set; }
+
+    /// <summary>The browser that can fetch what PDM's own connection cannot; null = own connection only.</summary>
+    public RelayRoute? Route { get; init; }
+
+    private RelayProxy? _proxy;
+    /// <summary>What yt-dlp has to go through; null = PDM's own connection.</summary>
+    private RelayProxy? ToolProxy => Route is { InUse: true } ? _proxy ??= new RelayProxy(Route) : null;
 
     /// <summary>The page did not work and this run takes the stream the browser found there (<see cref="VideoOptions.StreamUrl"/>).</summary>
     private bool _useStream;
@@ -249,7 +257,7 @@ public sealed partial class YtDlpRunner
 
     /// <summary>HLS and DASH videos come in hundreds of small pieces; several are fetched at once, as PDM's own engine does
     /// with files. With a speed limit one at a time: yt-dlp applies the limit to every piece by itself.</summary>
-    private int ParallelPieces => RateLimitBytes > 0 ? 1 : Math.Clamp(Engine?.Connections ?? 8, 1, 16);
+    private int ParallelPieces => RateLimitBytes > 0 ? 1 : Math.Clamp(Engine?.Connections ?? 8, 1, Route is { InUse: true } ? RelayRoute.MaxConnections : 16);
 
     /// <summary>The page the request comes from; for a stream found by the browser also what the browser sent when the
     /// page's player asked for it, because some servers check that.</summary>
@@ -292,12 +300,49 @@ public sealed partial class YtDlpRunner
 
     public async Task<DownloadOutcome> RunAsync(CancellationToken ct)
     {
-        try { return await RunCoreAsync(ct).ConfigureAwait(false); }
+        try { return await (Route == null ? RunCoreAsync(ct) : RunWithRouteAsync(Route, ct)).ConfigureAwait(false); }
         finally
         {
             DeleteCookieFile();
             DropInfo();
+            _proxy?.Dispose();
         }
+    }
+
+    /// <summary>Over PDM's own connection first; when the site does not serve that, everything once more through the browser.</summary>
+    private async Task<DownloadOutcome> RunWithRouteAsync(RelayRoute route, CancellationToken ct)
+    {
+        try
+        {
+            await ChooseWayAsync(route, _url, ct).ConfigureAwait(false);
+            var byBrowser = route.InUse;
+            var outcome = await RunCoreAsync(ct).ConfigureAwait(false);
+            if (byBrowser || !VideoErrors.BrowserMayHelp(outcome) || !await route.CanTakeOverAsync(ct).ConfigureAwait(false)) return Seen(outcome);
+
+            Log.Info("Video: trying again through the browser");
+            route.Use();
+            StartOver();
+            TryDelete(StreamMarker);
+            var other = Seen(await RunCoreAsync(ct).ConfigureAwait(false));
+            if (other.Completed || other.Cancelled || other.Error == DownloadErrorKind.Browser || Downloaded > 0) return other;
+            route.GiveBack();
+            return other.Error == DownloadErrorKind.Network ? outcome : other;
+        }
+        catch (BrowserGoneException) { return DownloadOutcome.Fail(DownloadErrorKind.Browser); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return DownloadOutcome.Stopped; }
+
+        DownloadOutcome Seen(DownloadOutcome o) =>
+            !o.Completed && !o.Cancelled && route.InUse && _proxy is { BrowserGone: true } ? DownloadOutcome.Fail(DownloadErrorKind.Browser) : o;
+    }
+
+    /// <summary>A site this PC cannot reach at all is left to the browser from the start: yt-dlp would wait for one time-out
+    /// after the other before it gives up.</summary>
+    private static async Task ChooseWayAsync(RelayRoute route, string url, CancellationToken ct)
+    {
+        route.Start();
+        if (route.InUse) await route.WaitAsync(ct).ConfigureAwait(false);
+        else if (route.MayTakeOver && !await HttpDownloader.IsReachableAsync(new Uri(url), ct).ConfigureAwait(false)
+                 && await route.CanTakeOverAsync(ct).ConfigureAwait(false)) route.Use();
     }
 
     private async Task<DownloadOutcome> RunCoreAsync(CancellationToken ct)
@@ -308,6 +353,7 @@ public sealed partial class YtDlpRunner
         Directory.CreateDirectory(TempDir);
         var hasCookies = WriteCookieFile();
         var stream = FileNames.IsHttpUrl(_options.StreamUrl, out _) ? _options.StreamUrl : null;
+        _useStream = false;
         DownloadOutcome? page = null;
         if (stream == null || !File.Exists(StreamMarker)) // after a pause: do not ask a page again that did not work
         {
@@ -331,7 +377,7 @@ public sealed partial class YtDlpRunner
         var found = await RunAttemptAsync(ct).ConfigureAwait(false);
         if (VideoErrors.WorthAnotherTry(found)) TryDelete(StreamMarker); // its address may have expired: begin with the page next time
         // What the page said explains more than what a guessed stream says.
-        return found.Completed || found.Cancelled || page == null || found.Error is DownloadErrorKind.Network or DownloadErrorKind.DiskFull or DownloadErrorKind.FileSystem ? found : page;
+        return found.Completed || found.Cancelled || page == null || found.Error is DownloadErrorKind.Network or DownloadErrorKind.Browser or DownloadErrorKind.DiskFull or DownloadErrorKind.FileSystem ? found : page;
     }
 
     private string StreamMarker => Path.Combine(TempDir, "use-stream");
@@ -372,7 +418,7 @@ public sealed partial class YtDlpRunner
         };
         foreach (var arg in BuildArguments()) psi.ArgumentList.Add(arg);
         psi.Environment["PYTHONIOENCODING"] = "utf-8";
-        ApplyNetwork(psi);
+        ApplyNetwork(psi, ToolProxy);
 
         using var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
         var lastError = new StringBuilder();
@@ -525,10 +571,39 @@ public sealed partial class YtDlpRunner
 
     /// <summary>Asks yt-dlp for the title and available qualities without downloading.
     /// Cookies are tried first or only after a failure, as for downloads (<see cref="CookiesFirst"/>).
+    /// With a <paramref name="route"/> the browser answers what PDM's own connection cannot, as for downloads.
     /// Throws <see cref="VideoException"/> when yt-dlp says why it cannot.</summary>
-    public static async Task<VideoInfo> GetInfoAsync(ToolManager tools, string url, bool playlist, CancellationToken ct, List<CookieData>? cookies = null, string? referrer = null)
+    public static async Task<VideoInfo> GetInfoAsync(ToolManager tools, string url, bool playlist, CancellationToken ct, List<CookieData>? cookies = null, string? referrer = null,
+        RelayRoute? route = null)
     {
         if (!tools.HasYtDlp) throw new InvalidOperationException("ytdlp-missing");
+        if (route == null) return await GetInfoWayAsync(tools, url, playlist, cookies, referrer, null, ct).ConfigureAwait(false);
+        try
+        {
+            await ChooseWayAsync(route, url, ct).ConfigureAwait(false);
+            VideoException? own = null;
+            if (!route.InUse)
+            {
+                try { return await GetInfoWayAsync(tools, url, playlist, cookies, referrer, null, ct).ConfigureAwait(false); }
+                catch (VideoException ex) when (VideoErrors.BrowserMayHelp(ex.Outcome)) { own = ex; }
+                if (!await route.CanTakeOverAsync(ct).ConfigureAwait(false)) throw own;
+                route.Use();
+            }
+            using var proxy = new RelayProxy(route);
+            try { return await GetInfoWayAsync(tools, url, playlist, cookies, referrer, proxy, ct).ConfigureAwait(false); }
+            catch (VideoException ex)
+            {
+                if (proxy.BrowserGone) throw new BrowserGoneException();
+                if (own == null) throw;
+                route.GiveBack();
+                throw ex.Outcome.Error == DownloadErrorKind.Network ? own : ex;
+            }
+        }
+        catch (BrowserGoneException) { throw new VideoException(DownloadOutcome.Fail(DownloadErrorKind.Browser)); }
+    }
+
+    private static async Task<VideoInfo> GetInfoWayAsync(ToolManager tools, string url, bool playlist, List<CookieData>? cookies, string? referrer, RelayProxy? proxy, CancellationToken ct)
+    {
         string? cookieFile = null;
         if (cookies is { Count: > 0 })
         {
@@ -542,12 +617,12 @@ public sealed partial class YtDlpRunner
             var first = cookieFile != null && CookiesFirst(url) ? cookieFile : null;
             try
             {
-                return await GetInfoCoreAsync(tools, url, playlist, first, referrer, ct).ConfigureAwait(false);
+                return await GetInfoCoreAsync(tools, url, playlist, first, referrer, proxy, ct).ConfigureAwait(false);
             }
             catch (VideoException ex) when (cookieFile != null && VideoErrors.WorthAnotherTry(ex.Outcome))
             {
                 Log.Info("Video info: trying again " + (first == null ? "with" : "without") + " the browser cookies");
-                return await GetInfoCoreAsync(tools, url, playlist, first == null ? cookieFile : null, referrer, ct).ConfigureAwait(false);
+                return await GetInfoCoreAsync(tools, url, playlist, first == null ? cookieFile : null, referrer, proxy, ct).ConfigureAwait(false);
             }
         }
         finally
@@ -565,9 +640,16 @@ public sealed partial class YtDlpRunner
     }
 
     /// <summary>PDM's proxy setting for yt-dlp: the custom proxy through the environment (its login stays off the
-    /// command line), or "--proxy ''" for a direct connection. Placed first, before the "--" that ends the options.</summary>
-    internal static void ApplyNetwork(ProcessStartInfo psi)
+    /// command line), or "--proxy ''" for a direct connection. Placed first, before the "--" that ends the options.
+    /// With <paramref name="relay"/> everything goes through the browser instead, which checks the certificates.</summary>
+    internal static void ApplyNetwork(ProcessStartInfo psi, RelayProxy? relay)
     {
+        if (relay != null)
+        {
+            foreach (var (k, v) in relay.ToolEnvironment()) psi.Environment[k] = v;
+            psi.ArgumentList.Insert(0, "--no-check-certificates");
+            return;
+        }
         foreach (var (k, v) in PDM.Core.Engine.NetConfig.ToolEnvironment()) psi.Environment[k] = v;
         if (PDM.Core.Engine.NetConfig.ToolProxyArgument() is { } proxy)
         {
@@ -576,7 +658,7 @@ public sealed partial class YtDlpRunner
         }
     }
 
-    private static async Task<VideoInfo> GetInfoCoreAsync(ToolManager tools, string url, bool playlist, string? cookieFile, string? referrer, CancellationToken ct)
+    private static async Task<VideoInfo> GetInfoCoreAsync(ToolManager tools, string url, bool playlist, string? cookieFile, string? referrer, RelayProxy? proxy, CancellationToken ct)
     {
         var psi = new ProcessStartInfo(tools.YtDlpPath)
         {
@@ -594,7 +676,7 @@ public sealed partial class YtDlpRunner
         psi.ArgumentList.Add("--");
         psi.ArgumentList.Add(url);
         psi.Environment["PYTHONIOENCODING"] = "utf-8";
-        ApplyNetwork(psi);
+        ApplyNetwork(psi, proxy);
         using var p = Process.Start(psi)!;
         using var job = ToolJob.Contain(p, singleProcess: false);
         var stdoutTask = p.StandardOutput.ReadToEndAsync(ct);

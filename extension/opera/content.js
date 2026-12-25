@@ -112,6 +112,14 @@
     hideTimer = setTimeout(() => { if (!bar || !bar.matches(':hover')) hide(); }, 1200);
   }
 
+  // The extension was updated or removed, so this script no longer reaches it. After an update a new one runs in this page.
+  function retire() {
+    enabled = false;
+    hide();
+    if (host) host.remove();
+    host = null;
+  }
+
   function videoAt(x, y) {
     for (let i = 0; i < videos.length; i++) {
       const r = videos[i].getBoundingClientRect();
@@ -122,6 +130,7 @@
 
   function onFrame() {
     framePending = false;
+    if (!chrome.runtime?.id) { retire(); return; }
     const v = videoAt(mouseX, mouseY);
     if (v) show(v);
     else if (current) scheduleHide();

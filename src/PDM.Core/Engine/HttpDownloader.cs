@@ -2,8 +2,10 @@ using System.Buffers;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Text;
 using Microsoft.Win32.SafeHandles;
 using PDM.Core.Models;
+using PDM.Core.Relay;
 using PDM.Core.Security;
 
 namespace PDM.Core.Engine;
@@ -12,6 +14,10 @@ public enum DownloadErrorKind
 {
     None,
     Network,
+    /// <summary>Has to go through the browser, and the browser is not connected.</summary>
+    Browser,
+    /// <summary>The site sends a web page in place of the file.</summary>
+    WebPage,
     HttpStatus,
     DiskFull,
     ContentChanged,
@@ -37,6 +43,8 @@ public sealed record DownloadOutcome(bool Completed, bool Cancelled, DownloadErr
         DownloadErrorKind.ContentChanged => "changed",
         DownloadErrorKind.RangeUnsupported => "norange",
         DownloadErrorKind.Network => "network",
+        DownloadErrorKind.Browser => "browser",
+        DownloadErrorKind.WebPage => "page",
         DownloadErrorKind.FileSystem => "fs",
         DownloadErrorKind.Video => Detail ?? "unknown:",
         _ => "unknown:" + (Detail ?? ""),
@@ -52,6 +60,8 @@ public sealed class ProbeInfo
     public bool SupportsRanges { get; init; }
     public string? FileName { get; init; }
     public string? ContentType { get; init; }
+    /// <summary>A web page, and not something the server offers for saving (some call everything "text/html").</summary>
+    public bool IsPage { get; init; }
     public string? ETag { get; init; }
     public string? LastModified { get; init; }
 }
@@ -63,6 +73,12 @@ public sealed class DownloadJob
     public string? Referrer { get; init; }
     public string UserAgent { get; init; } = EngineOptions.DefaultUserAgent;
     public CookieContainer? Cookies { get; init; }
+    /// <summary>The browser that can fetch the file when PDM's own connection cannot; null = own connection only.</summary>
+    public RelayRoute? Route { get; init; }
+    /// <summary>Content type the browser saw, or PDM the last time, if known.</summary>
+    public string? ExpectedType { get; init; }
+    /// <summary>A web page cannot be what is wanted: something else came before, or the address ends like that of a file.</summary>
+    public bool ExpectsFile => string.IsNullOrEmpty(ExpectedType) ? FileCategories.Of(Url.AbsolutePath) != FileCategory.Other : !HttpDownloader.IsPage(ExpectedType);
 
     // Resume state (empty for a fresh download).
     public string? TempPath { get; set; }
@@ -122,10 +138,11 @@ public sealed class HttpDownloader
         public DownloadOutcome Outcome { get; } = outcome;
     }
 
-    private sealed class RetryableException(string message, TimeSpan? retryAfter = null, bool throttled = false) : Exception(message)
+    private sealed class RetryableException(string message, TimeSpan? retryAfter = null, bool throttled = false, int status = 0) : Exception(message)
     {
         public TimeSpan? RetryAfter { get; } = retryAfter;
         public bool Throttled { get; } = throttled;
+        public int Status { get; } = status;
     }
 
     private const long UnknownEnd = long.MaxValue - 1;
@@ -140,6 +157,7 @@ public sealed class HttpDownloader
     private bool _rangesOk;
     private long _total = -1;
     private Uri _requestUrl = null!;
+    private bool _expectsFile;
     private volatile int _targetConnections;
     private int _activeWorkers;
     private int _waitingToRetry;
@@ -159,9 +177,12 @@ public sealed class HttpDownloader
     /// <summary>Nothing is arriving: every connection waits before it tries again.</summary>
     public bool IsRetrying => Volatile.Read(ref _waitingToRetry) is > 0 and var waiting && waiting >= ActiveWorkers;
 
+    /// <param name="limiters">The download's own limit first, then those it shares: whoever waits for his own limit must not
+    /// keep a portion of the shared one from the others meanwhile.</param>
     public HttpDownloader(DownloadJob job, EngineOptions options, params SpeedLimiter[] limiters)
     {
         _job = job;
+        _expectsFile = job.ExpectsFile;
         _options = options;
         _limiters = limiters;
         _targetConnections = Math.Clamp(options.Connections, 1, 16);
@@ -170,7 +191,7 @@ public sealed class HttpDownloader
     public int TargetConnections
     {
         get => _targetConnections;
-        set => _targetConnections = Math.Clamp(value, 1, 16);
+        set => _targetConnections = Math.Clamp(value, 1, _job.Route is { InUse: true } ? RelayRoute.MaxConnections : 16);
     }
 
     public int ActiveWorkers => Volatile.Read(ref _activeWorkers);
@@ -227,7 +248,18 @@ public sealed class HttpDownloader
         GentleMode.ApplyTo(file);
     }
 
-    public static HttpClient CreateClient(CookieContainer? cookies)
+    /// <summary>PDM's own connection; with a route, the browser can take its place.</summary>
+    /// <param name="expectsFile">A web page counts as a refusal.</param>
+    public static HttpClient CreateClient(CookieContainer? cookies, RelayRoute? route = null, bool expectsFile = false)
+    {
+        // A blocked site often just does not answer: with a browser that can take over there is no point in waiting long.
+        var own = OwnConnection(cookies, TimeSpan.FromSeconds(route is { MayTakeOver: true } ? 8 : 20));
+        return ClientFor(route == null ? own : new RouteHandler(route, own, new RelayHandler(route, cookies), expectsFile));
+    }
+
+    private static HttpClient ClientFor(HttpMessageHandler handler) => new(handler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
+
+    private static SocketsHttpHandler OwnConnection(CookieContainer? cookies, TimeSpan connectTimeout)
     {
         var handler = new SocketsHttpHandler
         {
@@ -236,13 +268,32 @@ public sealed class HttpDownloader
             AutomaticDecompression = DecompressionMethods.None,
             UseCookies = cookies != null,
             CookieContainer = cookies ?? new CookieContainer(),
-            ConnectTimeout = TimeSpan.FromSeconds(20),
+            ConnectTimeout = connectTimeout,
             MaxConnectionsPerServer = 32,
             PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
             ResponseDrainTimeout = TimeSpan.FromSeconds(1),
+            // Like browsers: a site may have put letters like "ş" into its cookies. .NET sends only ASCII unless it is told how.
+            RequestHeaderEncodingSelector = static (_, _) => Encoding.UTF8,
+            ResponseHeaderEncodingSelector = static (name, _) => name.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase) ? Encoding.UTF8 : null,
         };
         NetConfig.Apply(handler);
-        return new HttpClient(handler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
+        return handler;
+    }
+
+    /// <summary>Whether this PC can reach a server at all, whatever the answer is.</summary>
+    public static async Task<bool> IsReachableAsync(Uri url, CancellationToken ct)
+    {
+        using var client = ClientFor(OwnConnection(null, TimeSpan.FromSeconds(8)));
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(TimeSpan.FromSeconds(10));
+        using var req = new HttpRequestMessage(HttpMethod.Get, url);
+        req.Headers.TryAddWithoutValidation("User-Agent", EngineOptions.DefaultUserAgent);
+        try
+        {
+            using var _ = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, limit.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or OperationCanceledException) { return false; }
     }
 
     private HttpRequestMessage BuildRequest(Uri url, long? from, long? to)
@@ -257,16 +308,44 @@ public sealed class HttpDownloader
         return req;
     }
 
-    /// <summary>Sends a 1-byte range request to learn name, size and range support without downloading.</summary>
+    /// <summary>
+    /// Sends a 1-byte range request to learn name, size and range support without downloading. Gives up after 20 seconds,
+    /// or 30 when the browser may take over. Waiting for a browser that has to be there first is no part of that.
+    /// </summary>
     public static async Task<ProbeInfo> ProbeAsync(DownloadJob job, CancellationToken ct)
     {
-        using var client = CreateClient(job.Cookies);
-        var d = new HttpDownloader(job, new EngineOptions());
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        void StartLimit() => limit.CancelAfter(job.Route is { MayTakeOver: true } ? ProbeLimit * 1.5 : ProbeLimit);
+        // Not for the time in which the browser is waited for.
+        var tell = job.Route?.WaitingChanged;
+        if (job.Route != null) job.Route.WaitingChanged = waiting =>
+        {
+            if (waiting) limit.CancelAfter(Timeout.InfiniteTimeSpan); else StartLimit();
+            tell?.Invoke(waiting);
+        };
+        using var client = CreateClient(job.Cookies, job.Route, job.ExpectsFile);
+        var d = new HttpDownloader(job, new EngineOptions()) { _client = client };
         using var req = d.BuildRequest(job.Url, 0, 0);
-        using var resp = await SendForHeadersAsync(client, req, ct).ConfigureAwait(false);
-        if ((int)resp.StatusCode >= 400) throw new HttpRequestException($"HTTP {(int)resp.StatusCode}", null, resp.StatusCode);
-        return Describe(resp, job.Url);
+        StartLimit();
+        try
+        {
+            using var resp = await d.SendForHeadersAsync(req, limit.Token).ConfigureAwait(false);
+            if ((int)resp.StatusCode >= 400) throw new HttpRequestException($"HTTP {(int)resp.StatusCode}", null, resp.StatusCode);
+            return Describe(resp, job.Url);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new TimeoutException("no answer in time"); }
+        finally { if (job.Route != null) job.Route.WaitingChanged = tell; }
     }
+
+    /// <summary>How long a window waits for a site's answer.</summary>
+    public static TimeSpan ProbeLimit { get; set; } = TimeSpan.FromSeconds(20);
+
+    internal static bool IsPage(string? type) =>
+        type != null && (type.StartsWith("text/html", StringComparison.OrdinalIgnoreCase) || type.StartsWith("application/xhtml", StringComparison.OrdinalIgnoreCase));
+
+    /// <inheritdoc cref="ProbeInfo.IsPage"/>
+    internal static bool IsPage(HttpResponseMessage answer) =>
+        IsPage(answer.Content.Headers.ContentType?.MediaType) && !answer.Content.Headers.Contains("Content-Disposition");
 
     private static ProbeInfo Describe(HttpResponseMessage resp, Uri requested)
     {
@@ -293,6 +372,7 @@ public sealed class HttpDownloader
             SupportsRanges = ranges && total > 0 && !encoded,
             FileName = FileNames.FromContentDisposition(cd),
             ContentType = resp.Content.Headers.ContentType?.MediaType,
+            IsPage = IsPage(resp),
             ETag = resp.Headers.ETag?.ToString(),
             LastModified = resp.Content.Headers.LastModified?.ToString("R"),
         };
@@ -305,7 +385,7 @@ public sealed class HttpDownloader
         var workers = new List<Task>();
         try
         {
-            _client = CreateClient(_job.Cookies);
+            _client = CreateClient(_job.Cookies, _job.Route, _job.ExpectsFile);
             _requestUrl = _job.FinalUrl ?? _job.Url;
 
             HttpResponseMessage? firstResponse = null;
@@ -359,48 +439,11 @@ public sealed class HttpDownloader
             await WaitQuietly(workers).ConfigureAwait(false);
             return Finish();
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            cts.Cancel();
-            await WaitQuietly(workers).ConfigureAwait(false);
-            return DownloadOutcome.Stopped;
-        }
-        catch (FatalException fx)
-        {
-            cts.Cancel();
-            await WaitQuietly(workers).ConfigureAwait(false);
-            return fx.Outcome;
-        }
-        catch (Exception ex) when (NativeFile.IsDiskFull(ex))
-        {
-            cts.Cancel();
-            await WaitQuietly(workers).ConfigureAwait(false);
-            return DownloadOutcome.Fail(DownloadErrorKind.DiskFull);
-        }
-        catch (HttpRequestException ex)
-        {
-            cts.Cancel();
-            await WaitQuietly(workers).ConfigureAwait(false);
-            return DownloadOutcome.Fail(ex.StatusCode.HasValue ? DownloadErrorKind.HttpStatus : DownloadErrorKind.Network, (int)(ex.StatusCode ?? 0), ex.Message);
-        }
-        catch (RetryableException rx)
-        {
-            cts.Cancel();
-            await WaitQuietly(workers).ConfigureAwait(false);
-            return DownloadOutcome.Fail(DownloadErrorKind.Network, 0, rx.Message);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            cts.Cancel();
-            await WaitQuietly(workers).ConfigureAwait(false);
-            return DownloadOutcome.Fail(DownloadErrorKind.FileSystem, 0, ex.Message);
-        }
         catch (Exception ex)
         {
             cts.Cancel();
             await WaitQuietly(workers).ConfigureAwait(false);
-            Log.Error("Download failed", ex);
-            return DownloadOutcome.Fail(DownloadErrorKind.Unknown, 0, ex.Message);
+            return ct.IsCancellationRequested && ex is OperationCanceledException ? DownloadOutcome.Stopped : OutcomeOf(ex);
         }
         finally
         {
@@ -409,6 +452,23 @@ public sealed class HttpDownloader
             _file = null;
             _client?.Dispose();
             _client = null;
+        }
+    }
+
+    private static DownloadOutcome OutcomeOf(Exception error)
+    {
+        switch (error)
+        {
+            case FatalException fatal: return fatal.Outcome;
+            case var _ when NativeFile.IsDiskFull(error): return DownloadOutcome.Fail(DownloadErrorKind.DiskFull);
+            case BrowserGoneException: return DownloadOutcome.Fail(DownloadErrorKind.Browser);
+            case HttpRequestException { StatusCode: { } status }: return DownloadOutcome.Fail(DownloadErrorKind.HttpStatus, (int)status, error.Message);
+            case RetryableException { Status: > 0 and var status }: return DownloadOutcome.Fail(DownloadErrorKind.HttpStatus, status);
+            case HttpRequestException or RetryableException or TimeoutException: return DownloadOutcome.Fail(DownloadErrorKind.Network, 0, error.Message);
+            case IOException or UnauthorizedAccessException: return DownloadOutcome.Fail(DownloadErrorKind.FileSystem, 0, error.Message);
+            default:
+                Log.Error("Download failed", error);
+                return DownloadOutcome.Fail(DownloadErrorKind.Unknown, 0, error.Message);
         }
     }
 
@@ -455,24 +515,25 @@ public sealed class HttpDownloader
             HttpResponseMessage resp;
             try
             {
-                resp = await SendForHeadersAsync(_client!, req, ct).ConfigureAwait(false);
+                resp = await SendForHeadersAsync(req, ct).ConfigureAwait(false);
             }
-            catch (HttpRequestException) when (_requestUrl != _job.Url)
+            catch (Exception ex) when (IsNoConnection(ex) && _requestUrl != _job.Url)
             {
                 _requestUrl = _job.Url;
                 using var req2 = BuildRequest(_requestUrl, 0, 0);
-                resp = await SendForHeadersAsync(_client!, req2, ct).ConfigureAwait(false);
+                resp = await SendForHeadersAsync(req2, ct).ConfigureAwait(false);
             }
             using (resp)
             {
-                if ((int)resp.StatusCode >= 400 && _requestUrl != _job.Url)
+                var info = Describe(resp, _requestUrl);
+                if ((info.StatusCode >= 400 || info.IsPage && _expectsFile) && _requestUrl != _job.Url)
                 {
                     // The redirect target may have expired; ask the original URL again.
                     _requestUrl = _job.Url;
                     return await TryResumeAsync(ct).ConfigureAwait(false);
                 }
                 ThrowForStatus(resp, firstRequest: true);
-                var info = Describe(resp, _requestUrl);
+                ThrowForPage(resp);
                 // On resume a validator that disappeared also counts as a change: a server that stops sending the
                 // ETag may be serving different bytes of the same size, and old and new parts must never be mixed.
                 if (!info.SupportsRanges || info.TotalBytes != _job.TotalBytes
@@ -548,13 +609,23 @@ public sealed class HttpDownloader
     /// nothing would otherwise hold a connection for ever.</summary>
     public static TimeSpan HeaderTimeout = TimeSpan.FromSeconds(60);
 
-    private static async Task<HttpResponseMessage> SendForHeadersAsync(HttpClient http, HttpRequestMessage request, CancellationToken ct)
+    private async Task<HttpResponseMessage> SendForHeadersAsync(HttpRequestMessage request, CancellationToken ct)
+    {
+        // With a route, each of its two ways has the limit for itself.
+        var response = _job.Route != null
+            ? await _client!.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false)
+            : await LimitHeadersAsync(t => _client!.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, t), ct).ConfigureAwait(false);
+        if (_job.Route is { InUse: true } && _targetConnections > RelayRoute.MaxConnections) TargetConnections = RelayRoute.MaxConnections;
+        return response;
+    }
+
+    internal static async Task<HttpResponseMessage> LimitHeadersAsync(Func<CancellationToken, Task<HttpResponseMessage>> send, CancellationToken ct)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(HeaderTimeout);
         try
         {
-            var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, limit.Token).ConfigureAwait(false);
+            var response = await send(limit.Token).ConfigureAwait(false);
             limit.CancelAfter(Timeout.InfiniteTimeSpan); // headers are here: the body is watched by the stall timer, not by this
             return response;
         }
@@ -563,6 +634,9 @@ public sealed class HttpDownloader
             throw new TimeoutException("no response headers");
         }
     }
+
+    /// <summary>The server could not be reached or did not answer. (A browser that is not there has been waited for already.)</summary>
+    private static bool IsNoConnection(Exception ex) => ex is TimeoutException or HttpRequestException { StatusCode: null } and not BrowserGoneException;
 
     private static bool ValidatorGone(string? now, string? before) => string.IsNullOrEmpty(now) && !string.IsNullOrEmpty(before);
 
@@ -574,7 +648,7 @@ public sealed class HttpDownloader
             var req = BuildRequest(_job.Url, 0, _options.MaxRequestBytes > 0 ? _options.MaxRequestBytes - 1 : null);
             try
             {
-                resp = await SendForHeadersAsync(_client!, req, ct).ConfigureAwait(false);
+                resp = await SendForHeadersAsync(req, ct).ConfigureAwait(false);
                 if (IsRetryableStatus(resp.StatusCode) && attempt < Math.Min(_options.MaxRetries, 5))
                 {
                     var wait = RetryAfter(resp) ?? Backoff(attempt + 1);
@@ -584,7 +658,8 @@ public sealed class HttpDownloader
                 }
                 break;
             }
-            catch (HttpRequestException ex) when (ex.StatusCode == null && attempt < Math.Min(_options.MaxRetries, 5) && !ct.IsCancellationRequested)
+            // A server that does not even answer keeps every attempt waiting: two are enough, the list tries again later.
+            catch (Exception ex) when (IsNoConnection(ex) && attempt < Math.Min(_options.MaxRetries, ex is TimeoutException ? 1 : 5) && !ct.IsCancellationRequested)
             {
                 await WaitToRetryAsync(Backoff(attempt + 1), ct).ConfigureAwait(false);
             }
@@ -598,6 +673,8 @@ public sealed class HttpDownloader
         {
             ThrowForStatus(resp, firstRequest: true);
             var info = Describe(resp, _job.Url);
+            ThrowForPage(resp);
+            _expectsFile |= !info.IsPage;
             _requestUrl = info.FinalUrl;
             _job.FinalUrl = info.FinalUrl;
             Probed?.Invoke(info);
@@ -714,10 +791,12 @@ public sealed class HttpDownloader
         Interlocked.Increment(ref _activeWorkers);
         var buffer = ArrayPool<byte>.Shared.Rent(_options.BufferSize);
         var failures = 0;
+        long hadBefore = 0;
         try
         {
             while (!ct.IsCancellationRequested)
             {
+                if (failures == 0) hadBefore = Downloaded;
                 long pos, end;
                 lock (_lock)
                 {
@@ -739,7 +818,7 @@ public sealed class HttpDownloader
                         long? to = end == UnknownEnd ? null : end;
                         if (_rangesOk && _options.MaxRequestBytes > 0 && to.HasValue) to = Math.Min(to.Value, pos + _options.MaxRequestBytes - 1);
                         using var req = BuildRequest(_requestUrl, _rangesOk || pos > 0 ? pos : null, _rangesOk ? to : null);
-                        resp = await SendForHeadersAsync(_client!, req, ct).ConfigureAwait(false);
+                        resp = await SendForHeadersAsync(req, ct).ConfigureAwait(false);
                         ValidateSegmentResponse(resp, pos);
                     }
 
@@ -774,11 +853,14 @@ public sealed class HttpDownloader
                 }
                 catch (Exception ex) when (ex is RetryableException or HttpRequestException or IOException or OperationCanceledException or TimeoutException)
                 {
+                    bool gotSome;
+                    lock (_lock) gotSome = seg.Pos > pos;
+                    if (gotSome) failures = 0; // a line that drops now and then is no reason to give up while it moves on
                     failures++;
                     var rx = ex as RetryableException;
-                    if (rx?.Throttled == true)
+                    // The server limits us, or lets no further connection in while the others receive: use fewer from now on.
+                    if (rx?.Throttled == true || !gotSome && (failures >= 3 || ex is TimeoutException) && Downloaded > hadBefore)
                     {
-                        // Server is limiting us: use fewer connections from now on.
                         var others = ActiveWorkers - 1;
                         if (others > 0)
                         {
@@ -787,11 +869,9 @@ public sealed class HttpDownloader
                             return;
                         }
                     }
-                    if (failures > _options.MaxRetries)
+                    if (failures > _options.MaxRetries || ex is BrowserGoneException)
                     {
-                        SetFatal(ex is HttpRequestException { StatusCode: { } sc }
-                            ? DownloadOutcome.Fail(DownloadErrorKind.HttpStatus, (int)sc)
-                            : DownloadOutcome.Fail(DownloadErrorKind.Network, 0, ex.Message));
+                        SetFatal(OutcomeOf(ex is OperationCanceledException or IOException ? new RetryableException(ex.Message) : ex));
                         return;
                     }
                     await WaitToRetryAsync(rx?.RetryAfter ?? Backoff(failures), ct).ConfigureAwait(false);
@@ -905,6 +985,7 @@ public sealed class HttpDownloader
     private void ValidateSegmentResponse(HttpResponseMessage resp, long pos)
     {
         ThrowForStatus(resp, firstRequest: false);
+        ThrowForPage(resp); // the link has expired in the middle of the download
         if (resp.StatusCode == HttpStatusCode.PartialContent)
         {
             var cr = resp.Content.Headers.ContentRange;
@@ -925,15 +1006,22 @@ public sealed class HttpDownloader
         var code = (int)resp.StatusCode;
         if (code < 400) return;
         if (IsRetryableStatus(resp.StatusCode))
-            throw new RetryableException($"HTTP {code}", RetryAfter(resp), throttled: code == 429 || code == 503);
+            throw new RetryableException($"HTTP {code}", RetryAfter(resp), throttled: code == 429 || code == 503, status: code);
         if (code == 416)
             throw new FatalException(DownloadOutcome.Fail(DownloadErrorKind.ContentChanged, code));
         if (!firstRequest && code is 403 or 401 && ActiveWorkers > 1)
         {
             // Some servers answer 403 when a client opens too many connections.
-            throw new RetryableException($"HTTP {code}", TimeSpan.FromSeconds(3), throttled: true);
+            throw new RetryableException($"HTTP {code}", TimeSpan.FromSeconds(3), throttled: true, status: code);
         }
         throw new FatalException(DownloadOutcome.Fail(DownloadErrorKind.HttpStatus, code));
+    }
+
+    /// <summary>The site does not give the file, but says so with a page: a login, an expired link, a notice of the provider.
+    /// Saved under the file's name it would only look like a download, and what is there already would be lost.</summary>
+    private void ThrowForPage(HttpResponseMessage resp)
+    {
+        if (_expectsFile && IsPage(resp)) throw new FatalException(DownloadOutcome.Fail(DownloadErrorKind.WebPage));
     }
 
     private static bool IsRetryableStatus(HttpStatusCode status) =>

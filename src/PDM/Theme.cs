@@ -52,7 +52,9 @@ internal static class Theme
         r[typeof(Label)] = Style(typeof(Label), (Control.ForegroundProperty, Fg));
         r[typeof(CheckBox)] = Style(typeof(CheckBox), (Control.ForegroundProperty, Fg));
         r[typeof(RadioButton)] = Style(typeof(RadioButton), (Control.ForegroundProperty, Fg));
-        r[typeof(GroupBox)] = Style(typeof(GroupBox), (Control.ForegroundProperty, Fg), (Control.BorderBrushProperty, Border));
+        var group = Style(typeof(GroupBox), (Control.ForegroundProperty, Fg), (Control.BorderBrushProperty, Border));
+        group.Setters.Add(new Setter(Control.TemplateProperty, GroupTemplate()));
+        r[typeof(GroupBox)] = group;
         r[typeof(Expander)] = Style(typeof(Expander), (Control.ForegroundProperty, Fg)); // Windows' own style makes it black
         r[typeof(TextBox)] = Style(typeof(TextBox), (Control.BackgroundProperty, Input), (Control.ForegroundProperty, Fg), (Control.BorderBrushProperty, Border), (TextBox.CaretBrushProperty, Fg));
         r[typeof(PasswordBox)] = Style(typeof(PasswordBox), (Control.BackgroundProperty, Input), (Control.ForegroundProperty, Fg), (Control.BorderBrushProperty, Border), (PasswordBox.CaretBrushProperty, Fg));
@@ -111,6 +113,32 @@ internal static class Theme
             else s.Setters.Add(new Setter(p, new DynamicResourceExtension(k)));
         }
         return s;
+    }
+
+    /// <summary>One thin line with the caption in it. Windows' own draws white lines beside it, which glare in the dark theme.</summary>
+    private static ControlTemplate GroupTemplate()
+    {
+        static System.Windows.Data.Binding Own(string property) => new(property) { RelativeSource = System.Windows.Data.RelativeSource.TemplatedParent };
+        var content = new FrameworkElementFactory(typeof(ContentPresenter));
+        content.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 8, 0, 0)); // below the caption
+        var box = new FrameworkElementFactory(typeof(System.Windows.Controls.Border));
+        box.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 8, 0, 0)); // the line runs through the middle of the caption
+        box.SetValue(System.Windows.Controls.Border.CornerRadiusProperty, new CornerRadius(4));
+        box.SetValue(System.Windows.Controls.Border.BorderThicknessProperty, new Thickness(1));
+        box.SetBinding(System.Windows.Controls.Border.BorderBrushProperty, Own("BorderBrush"));
+        box.SetBinding(System.Windows.Controls.Border.PaddingProperty, Own("Padding"));
+        box.AppendChild(content);
+        var caption = new FrameworkElementFactory(typeof(TextBlock));
+        caption.SetBinding(TextBlock.TextProperty, Own("Header"));
+        caption.SetResourceReference(TextBlock.BackgroundProperty, Bg); // interrupts the line
+        caption.SetValue(TextBlock.PaddingProperty, new Thickness(4, 0, 4, 0));
+        caption.SetValue(FrameworkElement.MarginProperty, new Thickness(8, 0, 0, 0));
+        caption.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Left);
+        caption.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Top);
+        var both = new FrameworkElementFactory(typeof(Grid));
+        both.AppendChild(box);
+        both.AppendChild(caption);
+        return new ControlTemplate(typeof(GroupBox)) { VisualTree = both };
     }
 
     private static ControlTemplate ButtonTemplate()

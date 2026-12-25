@@ -85,6 +85,7 @@ internal sealed class ConvertWindow : PdmWindow
     {
         if (_running) return;
         _running = true;
+        using var work = _app.Manager.StartFileWork();
         var converter = new MediaConverter(_app.Manager.Tools);
         var failed = new List<string>();
         DownloadItem? last = null;

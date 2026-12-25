@@ -5,6 +5,10 @@ namespace PDM.Core.Engine;
 /// <summary>Token bucket shared by all connections that should obey one limit.</summary>
 public sealed class SpeedLimiter
 {
+    /// <summary>Most that is given out at once: about what one read from the network returns. The others miss whatever is taken
+    /// beyond that until it comes back, and a part of it is lost when it comes back late.</summary>
+    private const int MaxGrant = 64 * 1024;
+
     private readonly object _gate = new();
     private long _bytesPerSecond;
     private double _tokens;
@@ -43,6 +47,7 @@ public sealed class SpeedLimiter
         {
             var rate = BytesPerSecond;
             if (rate <= 0) return desired;
+            desired = Math.Min(desired, MaxGrant);
             double waitSeconds;
             lock (_gate)
             {

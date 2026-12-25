@@ -6,12 +6,13 @@ using PDM.Core;
 using PDM.Core.Engine;
 using PDM.Core.Ipc;
 using PDM.Core.Models;
+using PDM.Core.Relay;
 using PDM.Core.Security;
 using PDM.Core.Video;
 
 namespace PDM.Tests;
 
-internal static class Program
+internal static partial class Program
 {
     private static int _pass, _fail;
     private static readonly List<string> Report = new();
@@ -22,6 +23,7 @@ internal static class Program
     {
         if (FakeYtDlp.IsThisProcess) return FakeYtDlp.Run(args);
         if (args.Length == 4 && args[0] == GentleBench.ChildArgument) return await GentleBench.RunChildAsync(args);
+        if (args.Length > 2 && args[0] == BrowserBridge.HelperArgument) return await BrowserBridge.ActAsHelperAsync(args[1], args[2]);
         // The whole suite runs under the app's process protections, so anything they would break shows up here.
         Hardening.Apply();
         _work = Path.Combine(Path.GetTempPath(), "pdm-tests-" + Guid.NewGuid().ToString("N")[..8]);
@@ -30,16 +32,23 @@ internal static class Program
         AppPaths.EnsureDirectories();
         Log.Init(AppPaths.LogDir);
         _srv = new TestServer();
-        var hostExe = args.FirstOrDefault(a => a.EndsWith("PDM.NativeHost.exe", StringComparison.OrdinalIgnoreCase));
+        var hostExe = args.FirstOrDefault(a => a.EndsWith("PDM.NativeHost.exe", StringComparison.OrdinalIgnoreCase)) is { } host ? Path.GetFullPath(host) : null;
         // "--part=2/4": every fourth test starting with the second, so the suite can run as four processes at once.
         if (args.FirstOrDefault(a => a.StartsWith("--part=", StringComparison.Ordinal)) is { } part)
         {
             var numbers = part["--part=".Length..].Split('/').Select(int.Parse).ToArray();
             (_part, _parts) = (numbers[0] - 1, numbers[1]);
         }
-        _only = args.FirstOrDefault(a => a.StartsWith("--only=", StringComparison.Ordinal))?["--only=".Length..] ?? ""; // tests with this in their name
+        _only = args.FirstOrDefault(a => a.StartsWith("--only=", StringComparison.Ordinal))?["--only=".Length..] ?? ""; // tests with this in their name; "--only=!text": all others
 
         var sw = Stopwatch.StartNew();
+        if (args.FirstOrDefault(a => a.StartsWith("--browser=", StringComparison.Ordinal)) is { } browser)
+        {
+            var app = args.FirstOrDefault(a => a.StartsWith("--app=", StringComparison.Ordinal))?["--app=".Length..];
+            var published = args.FirstOrDefault(a => a.StartsWith("--published=", StringComparison.Ordinal))?["--published=".Length..];
+            await (app != null ? RunAppTestsAsync(browser["--browser=".Length..], app, published) : RunBrowserTestsAsync(browser["--browser=".Length..], hostExe));
+            return Finish(sw);
+        }
         // ---- unit ----
         Run("FileNames: path traversal, reserved names, bidi, length", TestSanitize);
         Run("FileNames: Content-Disposition (filename*, UTF-8, quotes)", TestContentDisposition);
@@ -87,6 +96,7 @@ internal static class Program
         await RunAsync("3 Pause + resume (new engine instance) continues, hash OK", TestPauseResume);
         await RunAsync("3b Resume after server file changed → restarts from zero", TestChangedOnResume);
         await RunAsync("3c Resume when the server dropped its ETag (same size, new bytes) → restarts, no mix", TestEtagGoneOnResume);
+        await RunAsync("3d A web page in place of the file: says so, saves nothing, keeps what is there", TestPageInstead);
         await RunAsync("7a Connection drops → retries, hash OK", TestDrops);
         await RunAsync("7b 429 + Retry-After → waits and succeeds", Test429);
         await RunAsync("7c 404 → fails with HTTP 404", Test404);
@@ -95,6 +105,7 @@ internal static class Program
         await RunAsync("Unknown size (chunked) → OK", TestChunked);
         await RunAsync("Redirect → follows, uses final URL", TestRedirect);
         await RunAsync("Cookies sent only to their own host across redirects", TestCookiesScoped);
+        await RunAsync("Cookies and page addresses with letters like ş or é: sent as browsers do", TestUnusualHeaders);
         await RunAsync("Speed limit 1 MB/s is respected", TestSpeedLimit);
         await RunAsync("Speed limits: a download's own low limit does not use up the shared limit of the others", TestSharedLimitNotWasted);
         await RunAsync("Speed limits: two downloads together stay under the one shared limit", TestSharedLimitTotal);
@@ -110,13 +121,28 @@ internal static class Program
         await RunAsync("Browser hand-over: the download is saved to disk before PDM answers ok; not its own duplicate", TestPendingHandOver);
         await RunAsync("Archives: .tar.gz extracts with the system tar", TestTarExtract);
         await RunAsync("Proxy: downloads go through the custom proxy (and its login)", TestProxyRouting);
-        await RunAsync("Site login: 401 without login; Basic login only for its own host", TestSiteLogin);
+        await RunAsync("Site login: 401 without login; Basic login only for its own host, also through the browser", TestSiteLogin);
         await RunAsync("Grabber: depth, same site, file types, file behind a page-like link", TestGrabber);
         await RunAsync("Convert: webm (VP9/Opus) → MP4 (H.264/AAC) and → MP3 with FFmpeg", TestConvert);
         await RunAsync("yt-dlp cookies: YouTube without cookies first; login sites with them; the other choice on failure", TestYtDlpCookieChoice);
         await RunAsync("Video: no useless second run, HLS pieces in parallel, the stream the browser found when a page fails", TestVideoRecovery);
+        await RunAsync("Engine: a server that serves only two connections → fewer are used; one that never answers → network error", TestFewConnectionsAllowed);
+        await RunAsync("Browser route: requests and answers arrive unchanged, flow control, cancel, browser closed", TestRelaySession);
+        await RunAsync("Browser route: garbage or too much data from the browser's side", TestRelayGarbage);
+        await RunAsync("Browser route: which browser a job may use; those not needed are let go", TestRelayHub);
+        Run("Browser route: who may connect, which browser a link came from, PDM's answer", TestRelayBridge);
+        await RunAsync("Browser route: a site only the browser can reach → downloaded through it, SHA-256, cookies per host", Relayed(TestRelayDownload));
+        await RunAsync("Browser route: used only when PDM's own connection cannot get the file and the browser can", Relayed(TestRelayRules));
+        await RunAsync("Browser route: extension reloaded → goes on; browser closed → says so and continues later", Relayed(TestRelayBrowserLeaves));
+        await RunAsync("Browser route: the list asks for the browser, waits for it, goes on when it is back, lets it go; the setting", Relayed(TestRelayManager));
+        await RunAsync("Browser route: chosen for one download, before, during and after it; setting changed while one waits", Relayed(TestRelayChoice));
+        await RunAsync("Browser route: link check and site grabber", Relayed(TestRelayWindows));
+        await RunAsync("Browser route: local proxy for yt-dlp (http, https, POST, chunked; password needed)", Relayed(TestRelayProxy));
+        await RunAsync("Browser route: videos of a blocked site and videos refused for this address", Relayed(TestRelayVideo));
         await RunAsync("Tool job: no child processes, limit reads back, closing it ends the tool", TestToolJob);
         await RunAsync("Gentle mode: lower priority without a memory cap", TestGentleMode);
+        await RunAsync("Unpacking and converting: PDM counts as busy and gentle until the last one ends; its tools are gentle, too", TestFileWork);
+        await RunAsync("Browser helper: replaced although a browser is running the old one, which goes on; the same one is left alone", TestHelperReplaced);
         await RunAsync("IPC: named pipe round trip (current-user only)", TestPipe);
         if (hostExe != null && File.Exists(hostExe))
         {
@@ -124,12 +150,18 @@ internal static class Program
             await RunAsync("4b Native host exe: rejects bad origin argument", () => TestNativeHostBadOrigin(hostExe));
             await RunAsync("4c Native host exe: Firefox (manifest path + our add-on ID) accepted, other add-ons refused", () => TestNativeHostFirefox(hostExe));
             await RunAsync("4d Native host exe: after the user closed PDM an automatic capture is not answered by starting it again", () => TestNativeHostClosedByUser(hostExe));
+            await RunAsync("4e Native host exe: connects the browser's fetching with PDM; ends with either side", Relayed(() => TestNativeHostRelay(hostExe)));
         }
         else
         {
             Skip("Native host exe tests", "pass the path to PDM.NativeHost.exe as an argument");
         }
 
+        return Finish(sw);
+    }
+
+    private static int Finish(Stopwatch sw)
+    {
         _srv.Dispose();
         try { Directory.Delete(_work, true); } catch { }
         Console.WriteLine();
@@ -144,7 +176,8 @@ internal static class Program
 
     private static string _only = "";
 
-    private static bool IsOurs(string name) => _number++ % _parts == _part && name.Contains(_only, StringComparison.OrdinalIgnoreCase);
+    private static bool IsOurs(string name) => _number++ % _parts == _part
+        && (_only.StartsWith('!') ? !name.Contains(_only[1..], StringComparison.OrdinalIgnoreCase) : name.Contains(_only, StringComparison.OrdinalIgnoreCase));
 
     private static void Run(string name, Action test)
     {
@@ -177,7 +210,14 @@ internal static class Program
     private static void Note(string text) => Report.Add("      " + text);
     private static void Pass(string name) { _pass++; Report.Add("PASS  " + name); Console.Write('.'); }
     private static void Skip(string name, string reason) { _skip++; Report.Add($"SKIP  {name}\n      {reason}"); Console.Write('s'); }
-    private static void Fail(string name, Exception ex) { _fail++; Report.Add($"FAIL  {name}\n      {ex.GetType().Name}: {ex.Message}"); Console.Write('F'); }
+    private static void Fail(string name, Exception ex)
+    {
+        _fail++;
+        Report.Add($"FAIL  {name}\n      {ex.GetType().Name}: {ex.Message}");
+        // What PDM itself wrote down shortly before usually explains it.
+        try { foreach (var line in Directory.GetFiles(AppPaths.LogDir, "*.log").SelectMany(File.ReadLines).TakeLast(6)) Report.Add("      log: " + line); } catch (IOException) { }
+        Console.Write('F');
+    }
 
     private static void Assert(bool cond, string message) { if (!cond) throw new Exception(message); }
     private static void Eq<T>(T expected, T actual, string what) { if (!EqualityComparer<T>.Default.Equals(expected, actual)) throw new Exception($"{what}: expected '{expected}', got '{actual}'"); }
@@ -348,7 +388,11 @@ internal static class Program
         Assert(!f.GetProperty("background").TryGetProperty("service_worker", out _), "no service worker (Firefox)");
         Assert(!f.TryGetProperty("key", out _), "no Chromium key");
         string Join(JsonElement e, string name) => string.Join(",", e.GetProperty(name).EnumerateArray().Select(x => x.GetString()).Order(StringComparer.Ordinal));
-        Eq(Join(c, "permissions"), Join(f, "permissions"), "same permissions");
+        // Firefox must not ask for more than it needs: downloads through the browser (relay.js) work in Chromium only, and it
+        // gives open pages the new content script by itself.
+        string[] chromiumOnly = ["alarms", "declarativeNetRequestWithHostAccess", "scripting"];
+        Eq(string.Join(",", Join(c, "permissions").Split(',').Except(chromiumOnly)), Join(f, "permissions"), "same permissions, but for those only Chromium needs");
+        Assert(chromiumOnly.All(p => Join(c, "permissions").Split(',').Contains(p)), "permissions only Chromium needs");
         Eq(Join(c, "host_permissions"), Join(f, "host_permissions"), "same host permissions");
         Eq(c.GetProperty("content_scripts").GetRawText(), f.GetProperty("content_scripts").GetRawText(), "same content scripts");
         Eq(c.GetProperty("content_security_policy").GetRawText(), f.GetProperty("content_security_policy").GetRawText(), "same CSP");
@@ -889,7 +933,7 @@ internal static class Program
         job ??= new DownloadJob { Url = new Uri(url) };
         var options = new EngineOptions { Connections = connections, MaxRetries = 8, RetryDelayScale = 0.05, StallTimeout = TimeSpan.FromSeconds(10), MaxRequestBytes = maxRequestBytes };
         if (closePieces > 0) (options.KeepWritesClose, options.ClosePieceBytes) = (true, closePieces);
-        var dl = new HttpDownloader(job, options, new[] { limiter, ownLimiter }.OfType<SpeedLimiter>().ToArray());
+        var dl = new HttpDownloader(job, options, new[] { ownLimiter, limiter }.OfType<SpeedLimiter>().ToArray());
         dl.ResolveTempPath = _ => path;
         var run = dl.RunAsync(ct);
         if (during != null) await during(dl);
@@ -1045,6 +1089,47 @@ internal static class Program
         Eq(TestServer.ExpectedSha(size, 2), Sha(p), "new content, not a mix");
     }
 
+    /// <summary>A login, an expired link or a notice of the provider comes with status 200, as if it were the file.</summary>
+    private static async Task TestPageInstead()
+    {
+        async Task<string?> Get(string path, string? type = null)
+        {
+            var (outcome, file, _) = await Download("", 4, new DownloadJob { Url = new Uri(_srv.Base + path), ExpectedType = type });
+            Assert(outcome.Completed == File.Exists(file), "saved only when it is the file");
+            return outcome.Completed ? new FileInfo(file).Length.ToString() : outcome.ErrorCode;
+        }
+        Eq("page", await Get("/file/200000?mode=vpnpage", "application/zip"), "the browser saw a file");
+        Eq("page", await Get("/file/200000/setup.zip?mode=vpnpage"), "the address is that of a file");
+        Eq("9", await Get("/file/200000?mode=vpnpage"), "nothing says that it is wrong");
+        Eq("9", await Get("/file/200000/setup.zip?mode=vpnpage", "text/html"), "the browser saw a page, too");
+        Eq("200000", await Get("/file/200000/setup.zip?mode=html,name"), "a file offered for saving, whatever the server calls it");
+        Eq("page", await Get("/file/200000/setup.zip?mode=html"), "without that nobody can tell");
+
+        // The link expires in the middle: what is there stays, and goes on with a new link.
+        const long size = 8L * 1024 * 1024;
+        var job = new DownloadJob { Url = new Uri($"{_srv.Base}/file/{size}?mode=drop,expires") };
+        var (o, path, dl) = await Download("", 4, job);
+        Eq("page", o.ErrorCode, "expired: " + o);
+        var there = dl.SnapshotSegments();
+        var had = there.Sum(s => s.Position - s.Start);
+        Assert(had is > 0 and < size && File.Exists(path), $"{had} bytes are there");
+        DownloadJob Again(string final, string url) => new()
+        {
+            Url = new Uri(_srv.Base + url), FinalUrl = new Uri(_srv.Base + final), ExpectedType = "application/octet-stream", TempPath = path,
+            TotalBytes = size, SupportsRanges = true, ETag = job.ETag, Segments = there.Select(s => new SegmentState { Start = s.Start, End = s.End, Position = s.Position }).ToList(),
+        };
+        var stamp = File.GetLastWriteTimeUtc(path);
+        (o, _, dl) = await Download("", 4, Again($"/file/{size}?mode=drop,expires", $"/file/{size}?mode=drop,expires"));
+        Eq("page", o.ErrorCode, "still expired: " + o);
+        Eq(stamp, File.GetLastWriteTimeUtc(path), "nothing was written");
+        // The address behind the redirect has expired, the original one is fine.
+        var before = _srv.BytesServed;
+        (o, _, _) = await Download("", 4, Again($"/file/{size}?mode=drop,expires", $"/file/{size}"));
+        Assert(o.Completed, "asked the original address: " + o);
+        Eq(TestServer.ExpectedSha(size), Sha(path), "sha256");
+        Assert(_srv.BytesServed - before <= size - had + 2 * 1024 * 1024, "without starting over");
+    }
+
     private static async Task TestEtagGoneOnResume()
     {
         const long size = 8L * 1024 * 1024;
@@ -1109,6 +1194,28 @@ internal static class Program
         Eq(TestServer.ExpectedSha(size), Sha(path), "sha256");
     }
 
+    /// <summary>.NET refuses to send anything but ASCII in headers unless told how; browsers send UTF-8.</summary>
+    private static async Task TestUnusualHeaders()
+    {
+        var job = new DownloadJob
+        {
+            Url = new Uri(_srv.Base + "/file/1000?mode=cookie"),
+            Cookies = Cookies.Build([new CookieData { Name = "sehir", Value = "Ağrı-é", Domain = "127.0.0.1", HostOnly = true }, new CookieData { Name = "session", Value = "abc", Domain = "127.0.0.1", HostOnly = true }]),
+            Referrer = "http://127.0.0.1/sayfa/ığdır?q=é",
+        };
+        var (o, _, _) = await Download("", 1, job);
+        Assert(o.Completed, "completed: " + o);
+        string Sent(string text) => Encoding.Latin1.GetString(Encoding.UTF8.GetBytes(text)); // as the server reads it, byte by byte
+        Assert(_srv.CookieLog.Last().Contains("sehir=" + Sent("Ağrı-é")), "cookie: " + _srv.CookieLog.Last());
+
+        // A cookie the server sets on the way goes back as it came; the name in Content-Disposition is read right.
+        var jar = new System.Net.CookieContainer();
+        var info = await HttpDownloader.ProbeAsync(new DownloadJob { Url = new Uri(_srv.Base + "/names"), Cookies = jar }, default);
+        Eq("şarkı üß.mp3", info.FileName, "name");
+        await HttpDownloader.ProbeAsync(new DownloadJob { Url = new Uri(_srv.Base + "/names"), Cookies = jar }, default);
+        Assert(_srv.CookieLog.Last().EndsWith("|sehir=" + Sent("Ağrı")), "cookie goes back: " + _srv.CookieLog.Last());
+    }
+
     private static async Task TestCookiesScoped()
     {
         const long size = 1024 * 1024;
@@ -1144,22 +1251,27 @@ internal static class Program
 
     private static async Task TestSharedLimitNotWasted()
     {
-        // Shared 2 MB/s. Download A also has its own 128 KB/s limit; B has none. A must not use up the shared limit
-        // while it waits for its own (before the fix B got almost nothing), so B gets nearly 2 MB/s.
-        var shared = new SpeedLimiter { BytesPerSecond = 2 * 1024 * 1024 };
-        var own = new SpeedLimiter { BytesPerSecond = 128 * 1024 };
-        using var stopA = new CancellationTokenSource();
-        var a = Download($"{_srv.Base}/file/{64L * 1024 * 1024}", 4, ct: stopA.Token, limiter: shared, ownLimiter: own);
-        await Task.Delay(300);
-        const long size = 4L * 1024 * 1024;
-        var sw = Stopwatch.StartNew();
-        var (o, path, _) = await Download($"{_srv.Base}/file/{size}", 4, limiter: shared);
-        sw.Stop();
-        stopA.Cancel();
-        try { await a; } catch { }
-        Assert(o.Completed, "completed");
-        Eq(TestServer.ExpectedSha(size), Sha(path), "sha256");
-        Assert(sw.Elapsed.TotalSeconds < 3.5, $"B took {sw.Elapsed.TotalSeconds:F2}s for 4 MB under a 2 MB/s shared limit (A wasted the shared limit)");
+        // Shared 2 MB/s. A needs only a little of it: because of its own limit of 128 KB/s, or because its server gives no
+        // more than 640 KB/s to its 8 connections. What A does not use has to reach B, so B takes 2 to 3 s for its 4 MB. (A
+        // used to take whole portions of the shared limit, keep them while it waited, and lose a part when giving them back.)
+        foreach (var (what, mode, connections, ownRate) in new[] { ("its own limit", "", 4, 128 * 1024), ("a slow server", "?mode=crawl", 8, 0) })
+        {
+            var shared = new SpeedLimiter { BytesPerSecond = 2 * 1024 * 1024 };
+            var own = new SpeedLimiter { BytesPerSecond = ownRate };
+            using var stopA = new CancellationTokenSource();
+            var a = Download($"{_srv.Base}/file/{64L * 1024 * 1024}{mode}", connections, ct: stopA.Token, limiter: shared, ownLimiter: own);
+            await Task.Delay(300);
+            const long size = 4L * 1024 * 1024;
+            var sw = Stopwatch.StartNew();
+            var (o, path, _) = await Download($"{_srv.Base}/file/{size}", 4, limiter: shared);
+            sw.Stop();
+            stopA.Cancel();
+            try { await a; } catch { }
+            Assert(o.Completed, "completed");
+            Eq(TestServer.ExpectedSha(size), Sha(path), "sha256");
+            Note($"beside a download held back by {what}: 4 MB in {sw.Elapsed.TotalSeconds:F2} s");
+            Assert(sw.Elapsed.TotalSeconds < 3.5, $"B took {sw.Elapsed.TotalSeconds:F2}s for 4 MB under a 2 MB/s shared limit beside a download held back by {what}");
+        }
     }
 
     private static async Task TestSharedLimitTotal()
@@ -1494,6 +1606,22 @@ internal static class Program
             Eq(DownloadStatus.Completed, ok.Status, "with login (error=" + ok.Error + ")");
             Eq(TestServer.ExpectedSha(size), Sha(ok.FullPath), "sha256");
             m3.Dispose();
+
+            // Through the browser PDM answers the site's question itself, by the same rules.
+            var hub = new RelayHub();
+            using var browser = FakeBrowser.Connect(hub, _srv);
+            settings.Logins.Add(new SiteLogin { Host = "login.test", User = "user", ProtectedPassword = Dpapi.Protect("pass") });
+            NetConfig.Configure(settings);
+            async Task<string> Ask(string url)
+            {
+                _srv.AuthLog.Clear();
+                var (o, _, _) = await Download("", 1, new DownloadJob { Url = new Uri(url), Route = new RelayRoute(hub, FakeBrowser.Opera, always: true) });
+                return (o.Completed ? "ok" : o.ErrorCode) + ": " + string.Join(",", _srv.AuthLog.Select(a => a.Length > 0 ? "login" : "none"));
+            }
+            Eq("ok: none,login", await Ask($"https://login.test/auth/{size}"), "sent when the site asks");
+            Eq("http:401: none", await Ask($"http://login.test/auth/{size}"), "never readable on the way");
+            Eq("http:401: none", await Ask($"https://third.test/auth/{size}"), "not to another site");
+            Eq("http:401: none,login,none", await Ask($"https://login.test/auth/redirect?to=https://third.test/auth/{size}"), "not to the site a redirect leads to");
         }
         finally { NetConfig.Configure(new AppSettings()); }
     }
@@ -1692,21 +1820,86 @@ internal static class Program
         Note($"normal priority:          {normal}");
         Note($"gentle mode (used):       {gentle}");
         Note($"background mode (1.2.23): {background}");
+        Note($"normal priority again:    {await GentleBench.MeasureAsync("normal", url, dir)}"); // slower than at first: it is the machine
         // The child keeps touching 120 MB; whoever caps the memory cannot keep it in RAM.
         Assert(gentle.WorkingSetMB >= 100, $"memory is not capped: only {gentle.WorkingSetMB} MB of the window stayed in RAM");
         Assert(gentle.PageFaults < 10 * Math.Max(normal.PageFaults, 20_000), $"no constant paging: {gentle.PageFaults} page faults against {normal.PageFaults}");
     }
 
+    private static async Task TestFileWork()
+    {
+        var settings = new AppSettings { DownloadFolder = Path.Combine(_work, "file work") };
+        settings.Normalize();
+        Assert(settings.GentleOnPc, "on unless switched off");
+        using var mgr = new DownloadManager(settings, new TestContext());
+        Assert(mgr is { IsBusy: false, HasFileWork: false } && !GentleMode.IsOn, "nothing to do");
+        var archive = mgr.StartFileWork();
+        var conversion = mgr.StartFileWork();
+        Assert(mgr is { IsBusy: true, HasFileWork: true, ActiveCount: 0 } && GentleMode.IsOn, "both run");
+        if (OperatingSystem.IsWindows())
+        {
+            using var tool = WaitingProgram();
+            Eq(ProcessPriorityClass.BelowNormal, tool.PriorityClass, "a tool's priority");
+            await EndAsync(tool);
+        }
+        archive.Dispose();
+        archive.Dispose();
+        Assert(mgr.IsBusy && GentleMode.IsOn, "the conversion still runs");
+        conversion.Dispose();
+        Assert(mgr is { IsBusy: false, HasFileWork: false } && !GentleMode.IsOn, "done");
+        settings.GentleOnPc = false;
+        using (mgr.StartFileWork()) Assert(mgr.IsBusy && !GentleMode.IsOn, "switched off in the settings");
+    }
+
+    /// <summary>A program that runs until <see cref="EndAsync"/>: the system's "sort", which waits for the end of its input.</summary>
+    private static Process WaitingProgram(string? copy = null)
+    {
+        var sort = OperatingSystem.IsWindows() ? Path.Combine(Environment.SystemDirectory, "sort.exe") : "/usr/bin/sort";
+        if (copy != null) File.Copy(sort, copy, overwrite: true);
+        return Process.Start(new ProcessStartInfo(copy ?? sort) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true })!;
+    }
+
+    private static async Task EndAsync(Process program)
+    {
+        program.StandardInput.Close();
+        await program.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    private static async Task TestHelperReplaced()
+    {
+        string helper = NativeHostRegistration.HostExePath, old = helper + ".old";
+        byte[] first = Encoding.UTF8.GetBytes("first version"), second = Encoding.UTF8.GetBytes("second version"), third = Encoding.UTF8.GetBytes("third version");
+        try
+        {
+            Directory.CreateDirectory(AppPaths.HostDir);
+            using var running = WaitingProgram(copy: helper);
+            NativeHostRegistration.EnsureHostExe(new MemoryStream(first));
+            Assert(File.ReadAllBytes(helper).SequenceEqual(first), "replaced");
+            Assert(!running.HasExited, "the old one goes on");
+            NativeHostRegistration.EnsureHostExe(new MemoryStream(second)); // once more, while the name for the old one is still taken
+            Assert(File.ReadAllBytes(helper) is var now && (now.SequenceEqual(second) || OperatingSystem.IsWindows() && now.SequenceEqual(first)), "a complete helper: " + Encoding.UTF8.GetString(now));
+            await EndAsync(running);
+            NativeHostRegistration.EnsureHostExe(new MemoryStream(third));
+            Assert(File.ReadAllBytes(helper).SequenceEqual(third), "replaced again");
+            Eq(Path.GetFileName(helper), string.Join(", ", Directory.GetFiles(AppPaths.HostDir).Select(Path.GetFileName)), "nothing else stays");
+            var written = File.GetLastWriteTimeUtc(helper);
+            await Task.Delay(50);
+            NativeHostRegistration.EnsureHostExe(new MemoryStream(third));
+            Eq(written, File.GetLastWriteTimeUtc(helper), "left alone when it is the same");
+        }
+        finally { Directory.Delete(AppPaths.HostDir, recursive: true); }
+    }
+
     private static async Task TestPipe()
     {
         var name = "PDM.test." + Guid.NewGuid().ToString("N");
-        using var server = new PipeServer(name, req => Task.FromResult(Encoding.UTF8.GetBytes("{\"echo\":" + req.Length + "}")));
+        using var server = new PipeServer(name, (req, _, _) => Task.FromResult<byte[]?>(Encoding.UTF8.GetBytes("{\"echo\":" + req.Length + "}")));
         server.Start();
         Assert(server.Running, "server running");
         var reply = await PipeClient.SendAsync(name, Encoding.UTF8.GetBytes("{\"type\":\"ping\"}"), TimeSpan.FromSeconds(2));
         Eq("{\"echo\":15}", Encoding.UTF8.GetString(reply!), "reply");
         // A second server with the same name must not be able to take over.
-        using var squatter = new PipeServer(name, _ => Task.FromResult(Array.Empty<byte>()));
+        using var squatter = new PipeServer(name, (_, _, _) => Task.FromResult<byte[]?>([]));
         squatter.Start();
         Assert(!squatter.Running, "second server with same name refused");
     }
@@ -1731,12 +1924,12 @@ internal static class Program
     {
         // The host talks to the real per-user pipe name, so run a test server under that name.
         string? seenOrigin = null;
-        using var server = new PipeServer(AppPaths.PipeName, req =>
+        using var server = new PipeServer(AppPaths.PipeName, (req, _, _) =>
         {
             var msg = BridgeProtocol.Parse(req, Allowed);
             using var doc = JsonDocument.Parse(req);
             seenOrigin = doc.RootElement.GetProperty("origin").GetString();
-            return Task.FromResult(msg is DownloadMessage d ? BridgeProtocol.Ok(d.Items.Count) : BridgeProtocol.Ok());
+            return Task.FromResult<byte[]?>(msg is DownloadMessage d ? BridgeProtocol.Ok(d.Items.Count) : BridgeProtocol.Ok());
         });
         server.Start();
         if (!server.Running) throw new Exception("PDM app seems to be running (pipe name taken) — close it to run this test");
@@ -1750,11 +1943,11 @@ internal static class Program
     private static async Task TestNativeHostFirefox(string hostExe)
     {
         string? seenOrigin = null;
-        using var server = new PipeServer(AppPaths.PipeName, req =>
+        using var server = new PipeServer(AppPaths.PipeName, (req, _, _) =>
         {
             using var doc = JsonDocument.Parse(req);
             seenOrigin = doc.RootElement.GetProperty("origin").GetString();
-            return Task.FromResult(BridgeProtocol.Parse(req, [ExtensionInfo.Origin, ExtensionInfo.FirefoxId]) is PingMessage ? BridgeProtocol.Ok() : BridgeProtocol.Error("type"));
+            return Task.FromResult<byte[]?>(BridgeProtocol.Parse(req, [ExtensionInfo.Origin, ExtensionInfo.FirefoxId]) is PingMessage ? BridgeProtocol.Ok() : BridgeProtocol.Error("type"));
         });
         server.Start();
         if (!server.Running) throw new Exception("PDM app seems to be running (pipe name taken) — close it to run this test");
@@ -1775,7 +1968,7 @@ internal static class Program
     private static async Task TestNativeHostClosedByUser(string hostExe)
     {
         // No PDM is listening (a test server that is stopped again at once proves the pipe name is free).
-        using (var probe = new PipeServer(AppPaths.PipeName, _ => Task.FromResult(BridgeProtocol.Ok())))
+        using (var probe = new PipeServer(AppPaths.PipeName, (_, _, _) => Task.FromResult<byte[]?>(BridgeProtocol.Ok())))
         {
             probe.Start();
             if (!probe.Running) throw new Exception("PDM app seems to be running (pipe name taken) — close it to run this test");

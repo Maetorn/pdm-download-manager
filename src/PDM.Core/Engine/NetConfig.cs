@@ -105,6 +105,12 @@ public static class NetConfig
     /// <summary>yt-dlp argument: "--proxy ''" forces a direct connection; null leaves yt-dlp on the system/env proxy.</summary>
     public static string? ToolProxyArgument() => _current.Mode == ProxyMode.None ? "" : null;
 
+    /// <summary>"Basic …" for a site with a saved login (a download through the browser answers a 401 itself); null when there
+    /// is none, or when the password would travel readable.</summary>
+    public static string? BasicLogin(Uri uri) =>
+        new SiteCredentials(_current.Logins).GetCredential(uri, "Basic") is { } login
+            ? "Basic " + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(login.UserName + ":" + login.Password)) : null;
+
     /// <summary>The login stored for a host (exact host, or a parent domain entry).</summary>
     public static SiteLogin? FindLogin(string host) => FindLogin(_current.Logins, host);
 

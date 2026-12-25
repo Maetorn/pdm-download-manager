@@ -10,6 +10,7 @@ using PDM.Core;
 using PDM.Core.Engine;
 using PDM.Core.Ipc;
 using PDM.Core.Models;
+using PDM.Core.Relay;
 
 namespace PDM;
 
@@ -32,6 +33,7 @@ internal sealed class SettingsWindow : PdmWindow
     private readonly TextBox _proxyAddr = new() { Padding = new Thickness(4) };
     private readonly TextBox _proxyUser = new() { Padding = new Thickness(4) };
     private readonly PasswordBox _proxyPass = new() { Padding = new Thickness(4) };
+    private readonly ComboBox _route = new() { MinWidth = 220, HorizontalAlignment = HorizontalAlignment.Left };
     // site logins (edited copy, saved with Save)
     private readonly List<SiteLogin> _logins;
     private readonly ListBox _loginList = new() { Height = 220 };
@@ -154,7 +156,8 @@ internal sealed class SettingsWindow : PdmWindow
             Ui.Field(Loc.T("Retries"), _retries, 280),
             Ui.Field(Loc.T("Timeout"), _timeout, 280),
             Ui.Text(Loc.T("UserAgent")), _ua,
-            ProxyPanel());
+            ProxyPanel(),
+            RoutePanel());
     }
 
     private UIElement ProxyPanel()
@@ -179,6 +182,24 @@ internal sealed class SettingsWindow : PdmWindow
         title.Margin = new Thickness(0, 14, 0, 4);
         return Panel(title, Ui.Field(Loc.T("ProxyMode"), _proxyMode, 160), custom);
     }
+
+    private UIElement RoutePanel()
+    {
+        foreach (var mode in new[] { BrowserRoute.Auto, BrowserRoute.Always, BrowserRoute.Never })
+        {
+            _route.Items.Add(new ComboBoxItem { Content = Loc.T("Route" + mode), Tag = mode });
+            if (_s.BrowserRoute == mode) _route.SelectedIndex = _route.Items.Count - 1;
+        }
+        var meaning = Ui.Text("", 12, brush: Theme.SubFg, wrap: true);
+        void Update() => meaning.Text = Loc.T("Route" + SelectedRoute() + "Hint");
+        _route.SelectionChanged += (_, _) => Update();
+        Update();
+        var title = Ui.Text(Loc.T("RouteTitle"), 13, true);
+        title.Margin = new Thickness(0, 14, 0, 4);
+        return Panel(title, Ui.Text(Loc.T("RouteHint"), 12, brush: Theme.SubFg, wrap: true), Ui.Field(Loc.T("RouteUse"), _route, 160), meaning);
+    }
+
+    private BrowserRoute SelectedRoute() => _route.SelectedItem is ComboBoxItem { Tag: BrowserRoute mode } ? mode : BrowserRoute.Auto;
 
     private UIElement Logins()
     {
@@ -361,6 +382,7 @@ internal sealed class SettingsWindow : PdmWindow
         _s.ProxyUser = _proxyUser.Text.Trim();
         if (_proxyPass.Password.Length > 0) _s.ProtectedProxyPassword = Core.Security.Dpapi.Protect(_proxyPass.Password);
         if (_s.ProxyUser.Length == 0) _s.ProtectedProxyPassword = null;
+        _s.BrowserRoute = SelectedRoute();
         _s.Logins = _logins;
         _s.ShowDialogForBrowserDownloads = _dialog.IsChecked == true;
         _s.AcceptBrowserCookies = _cookies.IsChecked == true;

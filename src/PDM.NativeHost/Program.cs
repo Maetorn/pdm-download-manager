@@ -14,7 +14,8 @@ namespace PDM.NativeHost;
 /// <summary>
 /// Native messaging host started by the browser. It forwards each message from the extension to the
 /// running PDM app over the per-user named pipe (tagged with the calling extension's origin) and writes
-/// the answer back. It never touches the network or the disk except for starting PDM.exe.
+/// the answer back. When the extension fetches for PDM, it passes messages on in both directions until one side ends the
+/// connection. It never touches the network or the disk except for starting PDM.exe.
 /// stdout is reserved for the protocol, so nothing else is printed.
 /// </summary>
 internal static partial class Program
@@ -57,7 +58,10 @@ internal static partial class Program
             byte[] reply;
             try
             {
-                reply = await ForwardAsync(pipeName, origin, message).ConfigureAwait(false);
+                var (type, source) = Describe(message);
+                var payload = type == null ? [] : Wrap(origin, message);
+                if (type == "relay") return await RelayAsync(pipeName, payload, stdin, stdout).ConfigureAwait(false);
+                reply = type == null ? Error("bad-json") : await ForwardAsync(pipeName, payload, type, source).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -68,34 +72,27 @@ internal static partial class Program
         }
     }
 
-    private static async Task<byte[]> ForwardAsync(string pipeName, string origin, byte[] message)
+    /// <summary>What the message is for; no type when it is not a JSON object.</summary>
+    private static (string? Type, string Source) Describe(byte[] message)
     {
-        string type, source;
         try
         {
             using var doc = JsonDocument.Parse(message, new JsonDocumentOptions { MaxDepth = 16 });
-            if (doc.RootElement.ValueKind != JsonValueKind.Object) return Error("bad-json");
-            type = doc.RootElement.TryGetProperty("type", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() ?? "" : "";
-            source = doc.RootElement.TryGetProperty("source", out var so) && so.ValueKind == JsonValueKind.String ? so.GetString() ?? "" : "";
+            return doc.RootElement.ValueKind == JsonValueKind.Object ? (Text(doc.RootElement, "type"), Text(doc.RootElement, "source")) : (null, "");
         }
-        catch (JsonException)
-        {
-            return Error("bad-json");
-        }
+        catch (JsonException) { return (null, ""); }
 
+        static string Text(JsonElement e, string name) => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+    }
+
+    /// <summary>The message, by now known to be JSON, with the origin the browser told us.</summary>
+    private static byte[] Wrap(string origin, byte[] message) => [.. Encoding.UTF8.GetBytes("{\"origin\":\"" + origin + "\",\"msg\":"), .. message, (byte)'}'];
+
+    private static async Task<byte[]> ForwardAsync(string pipeName, byte[] payload, string type, string source)
+    {
         // The app may bring its window to the front (the browser, our parent, has the foreground right): only PDM,
         // identified by the process at the other end of the pipe, gets that right.
         var wantsForeground = type is "download" or "video" or "show";
-
-        // The message is already validated JSON; wrap it with the origin the browser told us.
-        var wrapped = new byte[message.Length + origin.Length + 32];
-        var prefix = Encoding.UTF8.GetBytes("{\"origin\":\"" + origin + "\",\"msg\":");
-        var ms = new MemoryStream(wrapped.Length);
-        ms.Write(prefix);
-        ms.Write(message);
-        ms.WriteByte((byte)'}');
-        var payload = ms.ToArray();
-
         var reply = await TrySendAsync(pipeName, payload, TimeSpan.FromMilliseconds(800), wantsForeground).ConfigureAwait(false);
         if (reply != null) return reply;
 
@@ -115,6 +112,36 @@ internal static partial class Program
             if (reply != null) return reply;
         }
         return Error("not-running");
+    }
+
+    /// <summary>Connects the extension with PDM, which uses the same message format on its pipe: bytes are passed on as they
+    /// are. Ends with either side; never starts PDM.</summary>
+    private static async Task<int> RelayAsync(string pipeName, byte[] first, Stream stdin, Stream stdout)
+    {
+        try
+        {
+            using var pdm = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            await pdm.ConnectAsync(800).ConfigureAwait(false);
+            await WriteFrameAsync(pdm, first).ConfigureAwait(false);
+            // Not awaited to the end: a read from the browser that is still waiting ends with this process.
+            await Task.WhenAny(CopyAsync(stdin, pdm), CopyAsync(pdm, stdout)).ConfigureAwait(false);
+            return 0;
+        }
+        catch (Exception ex) when (ex is TimeoutException or IOException or UnauthorizedAccessException) { return 1; }
+
+        static async Task CopyAsync(Stream from, Stream to)
+        {
+            var buffer = new byte[256 * 1024];
+            try
+            {
+                for (int n; (n = await from.ReadAsync(buffer).ConfigureAwait(false)) > 0;)
+                {
+                    await to.WriteAsync(buffer.AsMemory(0, n)).ConfigureAwait(false);
+                    await to.FlushAsync().ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException) { }
+        }
     }
 
     private static async Task<byte[]?> TrySendAsync(string pipeName, byte[] payload, TimeSpan connectTimeout, bool allowForeground)

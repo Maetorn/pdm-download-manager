@@ -7,6 +7,7 @@ using System.Globalization;
 using System.Linq;
 using System.Reflection;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Interop;
@@ -15,6 +16,7 @@ using PDM.Core;
 using PDM.Core.Engine;
 using PDM.Core.Ipc;
 using PDM.Core.Models;
+using PDM.Core.Relay;
 using PDM.Core.Security;
 
 namespace PDM;
@@ -102,13 +104,15 @@ internal sealed class PdmApp : Application
         _scheduleTimer.Tick += (_, _) => CheckSchedule();
         _scheduleTimer.Start();
 
-        var tray = _startArgs.Contains("--tray", StringComparer.OrdinalIgnoreCase);
-        if (!tray) Main.Show();
+        bool Told(string arg) => _startArgs.Contains(arg, StringComparer.OrdinalIgnoreCase);
+        if (Told("--background")) Main.ShowActivated = false;
+        if (Told("--minimized")) Main.WindowState = WindowState.Minimized;
+        if (!Told("--tray")) Main.Show();
         HandleArgs(_startArgs, fromStart: true);
 
         Updates = new UpdateService(this);
         Updates.Start();
-        if (_startArgs.Contains("--updated", StringComparer.OrdinalIgnoreCase))
+        if (Told("--updated"))
             Tray.Balloon("PDM", Loc.F("UpdDone", AppPaths.Version), System.Windows.Forms.ToolTipIcon.Info);
 #if UI_TOUR
         if (tour) _ = UiTour.RunAsync(this, tourDir);
@@ -128,53 +132,68 @@ internal sealed class PdmApp : Application
         o != null && o.Length == 52 && o.StartsWith("chrome-extension://", StringComparison.Ordinal) && o.EndsWith('/') && o[19..51].All(c => c is >= 'a' and <= 'p');
 
     /// <summary>Runs on a pipe thread. Answers right away; UI work is posted to the dispatcher.</summary>
-    private Task<byte[]> HandleBridgeAsync(byte[] request)
+    private async Task<byte[]?> HandleBridgeAsync(byte[] request, Stream connection, CancellationToken ct)
     {
         BridgeMessage msg;
         try { msg = BridgeProtocol.Parse(request, _allowedOrigins); }
         catch (BridgeException ex)
         {
             Log.Warn("Bridge message rejected: " + ex.Code);
-            return Task.FromResult(BridgeProtocol.Error(ex.Code));
+            return BridgeProtocol.Error(ex.Code);
         }
 
         switch (msg)
         {
-            case PingMessage:
-                return Task.FromResult(BridgeProtocol.Ok());
+            case PingMessage { Client: null }:
+                return BridgeProtocol.Ok();
+            case PingMessage p:
+                return await OnUiAsync(() => true, 0, p.Client);
+            case RelayMessage when Settings.BrowserRoute == BrowserRoute.Never:
+                return BridgeProtocol.Error("relay");
+            case RelayMessage r:
+                await Manager.Browsers.ServeAsync(connection, r.Client, ct);
+                return null;
             case ShowMessage:
-                Dispatcher.BeginInvoke(ShowMain);
-                return Task.FromResult(BridgeProtocol.Ok());
+                _ = Dispatcher.BeginInvoke(ShowMain);
+                return BridgeProtocol.Ok();
             case ArgsMessage a:
-                Dispatcher.BeginInvoke(() => HandleArgs(a.Args, fromStart: false));
-                return Task.FromResult(BridgeProtocol.Ok());
+                _ = Dispatcher.BeginInvoke(() => HandleArgs(a.Args, fromStart: false));
+                return BridgeProtocol.Ok();
             // The extension cancels the browser's own download when PDM says ok, so ok is only sent once PDM really
             // has it (added to the list, or its window is open). Anything else answers an error and the browser keeps it.
             case DownloadMessage d:
-                return OnUiAsync(() => HandleDownloads(d), BridgeProtocol.Ok(d.Items.Count), saved: true);
+                return await OnUiAsync(() => HandleDownloads(d), d.Items.Count, d.Items[0].BrowserId, saved: true);
             case VideoMessage v:
-                return OnUiAsync(() =>
+                return await OnUiAsync(() =>
                 {
                     new VideoWindow(this, v).ShowAndActivate();
                     return true;
-                }, BridgeProtocol.Ok(1));
+                }, 1, v.BrowserId);
             case UpdateExtensionMessage { Firefox: true }:
-                Dispatcher.BeginInvoke(() => InstallFirefoxExtension(quiet: true));
-                return Task.FromResult(BridgeProtocol.Ok());
+                _ = Dispatcher.BeginInvoke(() => InstallFirefoxExtension(quiet: true));
+                return BridgeProtocol.Ok();
             default:
-                return Task.FromResult(BridgeProtocol.Error("type"));
+                return BridgeProtocol.Error("type");
         }
     }
 
-    /// <summary>Runs <paramref name="act"/> on the UI thread; <paramref name="ok"/> if it succeeded, an error otherwise.
+    /// <summary>Runs <paramref name="act"/> on the UI thread and answers with ok if it succeeded, else with an error.
+    /// <paramref name="client"/>: the browser that asks; the answer also says whether PDM needs a connection to it.
     /// <paramref name="saved"/>: only answers once the download list is on the disk (without holding up the window).</summary>
-    private async Task<byte[]> OnUiAsync(Func<bool> act, byte[] ok, bool saved = false)
+    private async Task<byte[]> OnUiAsync(Func<bool> act, int accepted, string? client, bool saved = false)
     {
         try
         {
-            if (!await Dispatcher.InvokeAsync(act)) return BridgeProtocol.Error("app");
+            var relay = false;
+            var done = await Dispatcher.InvokeAsync(() =>
+            {
+                if (!act()) return false;
+                relay = Manager.WantsBrowser(client);
+                return true;
+            });
+            if (!done) return BridgeProtocol.Error("app");
             if (saved) await Manager.WhenSaved.ConfigureAwait(false);
-            return ok;
+            return BridgeProtocol.Ok(accepted, relay);
         }
         catch (Exception ex)
         {
@@ -283,7 +302,7 @@ internal sealed class PdmApp : Application
     // ---------------- Firefox ----------------
 
     /// <summary>Puts the embedded Firefox add-on (.xpi) in %LOCALAPPDATA%\PDM\firefox when it changed.</summary>
-    private static void ExtractFirefoxExtension()
+    internal static void ExtractFirefoxExtension()
     {
         using var res = Assembly.GetExecutingAssembly().GetManifestResourceStream("firefox.xpi");
         if (res == null) return;
@@ -333,7 +352,7 @@ internal sealed class PdmApp : Application
     /// release Firefox: then about:debugging is opened for a temporary load and the file's path is copied.
     /// <paramref name="quiet"/>: asked by the add-on itself after a PDM update (no message when Firefox is missing).
     /// </summary>
-    public void InstallFirefoxExtension(bool quiet = false)
+    public static void InstallFirefoxExtension(bool quiet = false)
     {
         var owner = PdmWindow.VisibleOwner();
         var firefox = FindFirefox();
@@ -458,12 +477,13 @@ internal sealed class PdmApp : Application
             Tray.Balloon(Loc.T("NotifyFailed"), item.FileName + "\n" + Loc.ErrorText(item.Error), System.Windows.Forms.ToolTipIcon.Warning, ShowMain);
     }
 
-    private void OnQueueFinished(string queueId)
+    private async void OnQueueFinished(string queueId)
     {
         var action = Settings.FindQueue(queueId)?.PostAction ?? PostQueueAction.None;
         if (action == PostQueueAction.None) return;
+        while (Manager.HasFileWork && !_exiting) await Task.Delay(1000); // the last archive is still being unpacked
         // Exit / sleep / shut down only when nothing else is still downloading.
-        if (Manager.ActiveCount > 0) return;
+        if (Manager.ActiveCount > 0 || _exiting) return;
         if (action == PostQueueAction.ExitApp) { _ = ExitAsync(ask: false, byUser: true); return; }
         new CountdownWindow(this, action).ShowAndActivate();
     }
@@ -537,7 +557,7 @@ internal sealed class PdmApp : Application
     /// </summary>
     public void NoteActivity()
     {
-        var idle = Manager.ActiveCount == 0 && !Windows.OfType<Window>().Any(w => w.IsVisible);
+        var idle = !Manager.IsBusy && !Windows.OfType<Window>().Any(w => w.IsVisible);
         if (!idle)
         {
             _idleSince = DateTime.MaxValue;
@@ -553,11 +573,15 @@ internal sealed class PdmApp : Application
         Native.SetProcessWorkingSetSize(Native.GetCurrentProcess(), -1, -1);
     }
 
+    /// <summary>An update may restart PDM by itself: nothing runs that this would cut off (a shutdown countdown is a window,
+    /// too), and the user is not in the middle of something in one of its windows.</summary>
+    public bool MayRestart => !Manager.IsBusy && !Windows.OfType<Window>().Any(w => w.IsVisible && (w != Main || w.IsActive));
+
     /// <summary>Keeps Windows from sleeping while something downloads (screen may still turn off).</summary>
     public void UpdatePowerState()
     {
         LogLoad();
-        var want = Settings.PreventSleep && Manager.ActiveCount > 0;
+        var want = Settings.PreventSleep && Manager.IsBusy;
         if (want == _keepAwake) return;
         _keepAwake = want;
         Native.SetThreadExecutionState(want ? Native.ES_CONTINUOUS | Native.ES_SYSTEM_REQUIRED : Native.ES_CONTINUOUS);
@@ -720,6 +744,7 @@ internal sealed class PdmApp : Application
     {
         var path = item.FullPath;
         if (string.IsNullOrEmpty(path) || !File.Exists(path) || !_extracting.Add(path)) return;
+        using var work = Manager.StartFileWork();
         try
         {
             var folder = await Archives.ExtractAsync(path);

@@ -90,6 +90,7 @@ public static class Archives
             using (var src = entry.Open())
             using (var dst = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920))
             {
+                GentleMode.ApplyTo(dst.SafeFileHandle);
                 long written = 0;
                 int n;
                 while ((n = src.Read(buffer, 0, buffer.Length)) > 0)

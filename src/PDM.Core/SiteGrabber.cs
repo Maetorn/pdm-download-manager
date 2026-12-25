@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
 using PDM.Core.Engine;
+using PDM.Core.Relay;
 using PDM.Core.Security;
 
 namespace PDM.Core;
@@ -17,6 +18,8 @@ public sealed class GrabberOptions
     /// <summary>File types to collect (".zip", "pdf" …); empty = every link that is not a web page.</summary>
     public List<string> Extensions { get; set; } = new();
     public string? UserAgent { get; set; }
+    /// <summary>The browser that can read the pages when PDM's own connection cannot; null = own connection only.</summary>
+    public RelayRoute? Route { get; set; }
     public int Concurrency { get; set; } = 4;
 }
 
@@ -51,7 +54,8 @@ public sealed partial class SiteGrabber
     /// <summary>Pages read so far and files found so far (called from worker threads).</summary>
     public Action<int, int>? Progress { get; set; }
 
-    /// <summary>Runs until done or <paramref name="ct"/> is cancelled; either way returns the files found.</summary>
+    /// <summary>Runs until done or <paramref name="ct"/> is cancelled; either way returns the files found. When the pages have to
+    /// be read by the browser, which is not there, and nothing was found yet: <see cref="BrowserGoneException"/>.</summary>
     public async Task<List<GrabbedFile>> RunAsync(GrabberOptions o, CancellationToken ct)
     {
         if (!FileNames.IsHttpUrl(o.StartUrl, out var start)) throw new ArgumentException("Only http and https addresses can be grabbed.");
@@ -59,7 +63,7 @@ public sealed partial class SiteGrabber
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var site = SiteOf(start!.Host);
 
-        using var http = HttpDownloader.CreateClient(null);
+        using var http = HttpDownloader.CreateClient(null, o.Route);
         http.Timeout = TimeSpan.FromSeconds(30);
         var ua = string.IsNullOrWhiteSpace(o.UserAgent) ? EngineOptions.DefaultUserAgent : o.UserAgent;
 
@@ -79,6 +83,7 @@ public sealed partial class SiteGrabber
                 try
                 {
                     if (Volatile.Read(ref pages) >= o.MaxPages) return;
+                    if (o.Route is { InUse: true } route) await route.WaitAsync(ct).ConfigureAwait(false); // no part of the time for the page
                     var (links, fileName) = await ReadPageAsync(http, page, ua, ct).ConfigureAwait(false);
                     Interlocked.Increment(ref pages);
                     lock (files)
@@ -104,12 +109,13 @@ public sealed partial class SiteGrabber
                         Progress?.Invoke(pages, files.Count);
                     }
                 }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (Exception ex) when (ex is BrowserGoneException || ex is OperationCanceledException && ct.IsCancellationRequested) { throw; }
                 catch (Exception ex) { Log.Info($"Grabber: {FileNames.Redact(page.AbsoluteUri)}: {ex.GetType().Name}"); }
                 finally { gate.Release(); }
             }).ToList();
             try { await Task.WhenAll(tasks).ConfigureAwait(false); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; } // stopped: keep what was found
+            catch (BrowserGoneException) when (files.Count > 0) { break; }
             level = next.Take(Math.Max(0, o.MaxPages - pages)).ToList();
         }
         lock (files) return files.Values.ToList();

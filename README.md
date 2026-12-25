@@ -31,6 +31,8 @@ change it in Settings → General).
 - Site grabber (More → "Site grabber…"): follows linked pages to a chosen depth and lists the files (e.g. only zip, pdf)
 - Convert: right click a finished video/audio file → Convert → MP3 or MP4 (H.264/AAC; streams that already fit are copied)
 - Proxy (Windows setting, direct, or an HTTP/SOCKS5 address with optional login) for downloads, video tools and updates
+- Downloads through the browser: what PDM cannot get itself (a blocked site, a file that is not available in your country,
+  a link made for the browser's VPN), the open Opera, Chrome or Edge fetches for it, with the VPN or proxy that is on there
 - Site logins for sites that ask for a username and password (HTTP Basic/Digest), stored encrypted
 - Light on resources: frees memory when idle in the tray, does no list work while the window is hidden, batches small
   network reads into one disk write; the browser bridge (native host) is compiled to machine code and starts in milliseconds
@@ -57,10 +59,14 @@ To uninstall: Settings → About → "Uninstall PDM…", or Windows "Apps & feat
 
 Every change merged into `main` is built and tested on Windows by GitHub Actions and published under **Releases**
 (the last 5 are kept). PDM checks a few minutes after it starts and every 6 hours; it downloads a newer version,
-verifies its SHA-256 and swaps itself in **only while nothing is downloading**. No account or token is needed.
+verifies its SHA-256 and swaps itself in **only when that disturbs nothing**: no download, extraction or conversion is
+running and you are not working in one of its windows. While something downloads the check itself waits, too, because the
+update is a large file. No account or token is needed.
 Check by hand: Settings → Updates → **Check now**.
 
-When PDM updates, it also updates the extension folder; the extension notices and reloads itself.
+When PDM updates, it also updates the extension folder. The extension notices when it next talks to PDM and reloads itself:
+when the browser starts, with the next download, or at once when you click the PDM icon in the browser. Pages that are
+open do not have to be loaded again.
 
 ## Browser extension (Opera, Chrome, Edge — Firefox below)
 
@@ -84,6 +90,7 @@ The Firefox add-on has the same features. PDM puts it in `%LOCALAPPDATA%\PDM\fir
 - **Install:** PDM → Settings → Browser → "How to install the browser extension?" → **Add to Firefox**.
 - In Firefox a download starts in Firefox first; the add-on pauses it at once and asks PDM. If PDM takes it, Firefox's
   copy is cancelled; otherwise it continues in Firefox (nothing is lost).
+- Downloads through the browser (see "VPN, proxy and downloads through the browser") do not work with Firefox.
 
 #### Signing the Firefox add-on
 
@@ -128,10 +135,40 @@ Without a signature "Add to Firefox" opens `about:debugging`: use **Load Tempora
 - **Folders by type:** downloads go to subfolders of your Downloads folder — **Compressed**, **Documents**, **Music**,
   **Programs**, **Video**; other files go to Downloads itself. Turn off in Settings → Files.
 
+## VPN, proxy and downloads through the browser
+
+PDM uses the connection of this PC. A VPN for the whole PC works for PDM as well, and so does a proxy (Settings →
+Connection). A VPN that is part of a browser, like the free one in Opera, only covers that browser: PDM does not go through
+it, sites see this PC's own address, and what the VPN unlocks in the browser can fail in PDM.
+
+For that case PDM can have the browser fetch a file or video. Settings → Connection → "Downloads through the browser":
+
+- **Automatic** (default): only when PDM cannot get something itself. PDM tries its own connection first.
+- **Always:** PDM does not connect to sites itself, only the browser does (except for updates of PDM and its video tools).
+  Downloads wait while the browser is closed.
+- **Never:** PDM only uses its own connection.
+
+A single download can be sent through the browser as well: "Download through the browser" is in the add window (under
+"Advanced"), the video window, the site grabber and the right-click menu of the list. The list shows it as "Via Opera (4)".
+
+Good to know:
+
+- PDM's extension has to be in the browser, and the browser has to stay open. When PDM waits for it, click the PDM icon in
+  the browser once.
+- It works with Opera, Chrome and Edge (other Chromium browsers such as Brave and Vivaldi should work the same way), not
+  with Firefox. A private window never downloads for PDM.
+- PDM uses the browser a link came from. For a link you add by hand, or one from a private window, it is the one that
+  connected last; PDM stores nothing in that browser (no history, no cookies, no cached copy).
+- At most 4 connections per download go through the browser, so its own pages stay quick.
+- The browser sends what PDM sends (including the cookies it gave PDM for this download) and adds no others of its own.
+- PDM has no VPN of its own. That would need servers somebody has to run and you would have to trust.
+
 ## Security
 
-- PDM **opens no network ports**. The extension talks to it through a local named pipe open only to your Windows user,
-  and only the PDM extension's ID is accepted.
+- PDM **opens no port to the network**. The extension talks to it through a local named pipe open only to your Windows
+  user, and only the PDM extension's ID is accepted. The one local port PDM can open belongs to videos that go through the
+  browser: yt-dlp and FFmpeg only know proxies, so PDM is one for them while the video downloads. It listens on 127.0.0.1
+  only and asks for a random password.
 - Only `http`/`https` is downloaded; certificate checks cannot be turned off.
 - File names are cleaned (writing outside the folder, hidden Unicode tricks and reserved names are blocked).
 - Finished files are handed to Windows ("downloaded from the internet" mark + antivirus scan). Downloads are never run

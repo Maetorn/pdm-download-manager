@@ -11,6 +11,7 @@ using System.Windows.Threading;
 using PDM.Core;
 using PDM.Core.Engine;
 using PDM.Core.Models;
+using PDM.Core.Relay;
 using PDM.Core.Security;
 
 namespace PDM;
@@ -56,6 +57,10 @@ internal sealed class AddDownloadWindow : PdmWindow
 
     private readonly IReadOnlyList<DownloadItem> _pending;
     private bool _submitted;
+    private readonly WindowBrowser _browser;
+    private readonly CheckBox? _through;
+    /// <summary>The address that was looked up through the browser: it is the one to fetch it, too.</summary>
+    private string? _byBrowser;
 
     private AddDownloadWindow(PdmApp app, AddRequest template, List<AddRequest>? batch, IReadOnlyList<DownloadItem>? pending)
     {
@@ -63,7 +68,9 @@ internal sealed class AddDownloadWindow : PdmWindow
         _pending = pending ?? [];
         _template = template;
         _batch = batch is { Count: > 1 } ? batch : null;
-        Title = _batch != null ? Loc.F("BatchLinks", _batch.Count) : (template.Cookies != null || template.PageUrl != null ? Loc.T("BrowserDownloadTitle") : Loc.T("AddTitle"));
+        _browser = new WindowBrowser(app, this, template.BrowserId);
+        _byBrowser = template.ViaBrowser ? template.Url : null;
+        Title = _batch != null ? Loc.F("BatchLinks", _batch.Count) : Loc.T(_pending.Count > 0 ? "BrowserDownloadTitle" : "AddTitle");
         Width = 640;
         SizeToContent = SizeToContent.Height;
         ResizeMode = ResizeMode.CanMinimize;
@@ -106,6 +113,11 @@ internal sealed class AddDownloadWindow : PdmWindow
             adv.Children.Add(Ui.Field(Loc.T("Referrer"), _referrer, 200));
             _referrer.Text = template.Referrer ?? "";
             _sha.Text = template.ExpectedSha256 ?? "";
+            if (Ui.ThroughBrowser(app.Settings, template.BrowserOnly) is { } through)
+            {
+                through.Click += (_, _) => { _byBrowser = null; _ = ProbeAsync(); };
+                adv.Children.Add(_through = through);
+            }
             root.Children.Add(new Expander { Header = Loc.T("Advanced"), Content = adv, Margin = new Thickness(0, 6, 0, 0) });
             root.Children.Add(_info);
             root.Children.Add(_loginButton);
@@ -220,7 +232,10 @@ internal sealed class AddDownloadWindow : PdmWindow
         if (boxes.Count == 0) return;
         int done = 0, bad = 0;
         long total = 0;
-        _checkStatus.Text = Loc.F("CheckingLinks", 0, boxes.Count);
+        // Finding out that PDM's own connection does not reach a site can take a while: once for each site is enough.
+        var byBrowser = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void Show(bool waiting) => _checkStatus.Text = waiting ? Loc.T("BrowserWaitHint") : Loc.F("CheckingLinks", done, boxes.Count);
+        Show(false);
         using var gate = new SemaphoreSlim(4);
         async System.Threading.Tasks.Task CheckOne(CheckBox cb)
         {
@@ -230,28 +245,37 @@ internal sealed class AddDownloadWindow : PdmWindow
                 var r = (AddRequest)cb.Tag;
                 string label;
                 var ok = false;
-                using var one = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
-                one.CancelAfter(TimeSpan.FromSeconds(20));
                 try
                 {
                     if (!FileNames.IsHttpUrl(r.Url, out var uri)) throw new ArgumentException("url");
+                    var route = _browser.Route(r.ViaBrowser || byBrowser.Contains(uri!.Host), r.BrowserOnly, Show, cts.Token);
                     var job = new DownloadJob
                     {
                         Url = uri!,
                         Referrer = r.Referrer,
                         UserAgent = !string.IsNullOrWhiteSpace(_app.Settings.CustomUserAgent) ? _app.Settings.CustomUserAgent : r.UserAgent ?? EngineOptions.DefaultUserAgent,
                         Cookies = _app.Settings.AcceptBrowserCookies ? Cookies.Build(r.Cookies) : null,
+                        Route = route,
+                        ExpectedType = r.ContentType,
                     };
-                    var info = await System.Threading.Tasks.Task.Run(() => HttpDownloader.ProbeAsync(job, one.Token), one.Token);
-                    ok = true;
-                    if (info.TotalBytes > 0) { r.SizeHint = info.TotalBytes; total += info.TotalBytes; }
-                    label = info.TotalBytes > 0 ? Ui.Size(info.TotalBytes) : Loc.T("SizeUnknown");
+                    var info = await System.Threading.Tasks.Task.Run(() => HttpDownloader.ProbeAsync(job, cts.Token), cts.Token);
+                    if (cts.IsCancellationRequested) return;
+                    _browser.Keep(route);
+                    if (route is { InUse: true })
+                    {
+                        byBrowser.Add(uri!.Host);
+                        (r.ViaBrowser, r.BrowserId) = (true, route.Client);
+                    }
+                    ok = !(info.IsPage && job.ExpectsFile);
+                    if (ok && info.TotalBytes > 0) { r.SizeHint = info.TotalBytes; total += info.TotalBytes; }
+                    label = !ok ? "✗ " + Loc.T("WebPage") : info.TotalBytes > 0 ? Ui.Size(info.TotalBytes) : Loc.T("SizeUnknown");
                 }
-                catch (OperationCanceledException) when (cts.IsCancellationRequested) { throw; }
+                catch (OperationCanceledException) { throw; }
+                catch (BrowserGoneException) { cts.Cancel(); throw; } // says nothing about the links
                 catch (Exception ex)
                 {
                     label = "✗ " + (ex is HttpRequestException h && h.StatusCode is { } sc ? ((int)sc).ToString(CultureInfo.InvariantCulture)
-                        : ex is OperationCanceledException ? Loc.T("ProbeTimeout") : Loc.T("Unreachable"));
+                        : ex is TimeoutException ? Loc.T("ProbeTimeout") : Loc.T("Unreachable"));
                 }
                 if (cts.IsCancellationRequested) return;
                 ((TextBlock)cb.Content).Text = "[" + label + "]   " + _rowText[cb];
@@ -262,12 +286,13 @@ internal sealed class AddDownloadWindow : PdmWindow
                     bad++;
                 }
                 done++;
-                _checkStatus.Text = Loc.F("CheckingLinks", done, boxes.Count);
+                Show(false);
             }
             finally { gate.Release(); }
         }
         try { await System.Threading.Tasks.Task.WhenAll(boxes.Select(CheckOne)); }
         catch (OperationCanceledException) { return; }
+        catch (BrowserGoneException) { if (cts == _checkCts) _checkStatus.Text = Loc.T("NoBrowser"); return; }
         _checkStatus.Text = Loc.F("LinksChecked", boxes.Count - bad, bad, total > 0 ? Ui.Size(total) : "?");
     }
 
@@ -365,23 +390,34 @@ internal sealed class AddDownloadWindow : PdmWindow
             _info.Text = text.Length > 0 ? Loc.T("InvalidUrl") : "";
             return;
         }
-        var cts = _probeCts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var cts = _probeCts = new CancellationTokenSource();
         _info.Text = Loc.T("Checking");
         _loginButton.Visibility = Visibility.Collapsed;
         try
         {
+            var route = _browser.Route(text == _byBrowser, _through?.IsChecked == true, waiting => _info.Text = Loc.T(waiting ? "BrowserWaitHint" : "Checking"), cts.Token);
             var job = new DownloadJob
             {
                 Url = uri!,
                 Referrer = string.IsNullOrWhiteSpace(_referrer.Text) ? _template.Referrer : _referrer.Text.Trim(),
                 UserAgent = !string.IsNullOrWhiteSpace(_app.Settings.CustomUserAgent) ? _app.Settings.CustomUserAgent : _template.UserAgent ?? EngineOptions.DefaultUserAgent,
                 Cookies = _app.Settings.AcceptBrowserCookies ? Cookies.Build(_template.Cookies) : null,
+                Route = route,
+                ExpectedType = text == _template.Url ? _template.ContentType : null,
             };
             var info = await System.Threading.Tasks.Task.Run(() => HttpDownloader.ProbeAsync(job, cts.Token), cts.Token);
             if (cts.IsCancellationRequested || !IsLoaded) return;
+            _browser.Keep(route);
+            _byBrowser = route is { InUse: true } ? text : null;
+            if (info.IsPage && job.ExpectsFile)
+            {
+                _info.Text = Loc.T("PageInstead"); // its name and size are not those of the file
+                return;
+            }
             var parts = new List<string> { info.TotalBytes > 0 ? Ui.Size(info.TotalBytes) : Loc.T("SizeUnknown") };
             parts.Add(info.SupportsRanges && info.StatusCode == 206 ? Loc.T("Resumable") : Loc.T("NotResumable"));
             if (!string.IsNullOrEmpty(info.ContentType)) parts.Add(info.ContentType!);
+            if (route is { InUse: true }) parts.Add(Loc.Via(route.Client));
             _info.Text = string.Join("  ·  ", parts);
             _probedSize = info.TotalBytes;
             UpdateWarnings();
@@ -395,15 +431,16 @@ internal sealed class AddDownloadWindow : PdmWindow
                 UpdateWarnings();
             }
         }
-        catch (OperationCanceledException) when (cts != _probeCts) { }
+        catch (OperationCanceledException) { }
         catch (Exception ex)
         {
             if (cts != _probeCts) return;
             var reason = ex switch
             {
+                BrowserGoneException => Loc.T("NoBrowser"),
                 HttpRequestException { StatusCode: { } sc } => Loc.ErrorText("http:" + ((int)sc).ToString(CultureInfo.InvariantCulture)),
                 HttpRequestException => Loc.T("Unreachable"), // no answer: name not found, refused, TLS failure …
-                OperationCanceledException or TimeoutException => Loc.T("ProbeTimeout"),
+                TimeoutException => Loc.T("ProbeTimeout"),
                 _ => ex.Message,
             };
             _info.Text = Loc.F("ProbeFailed", reason);
@@ -459,7 +496,7 @@ internal sealed class AddDownloadWindow : PdmWindow
                 {
                     // "img[001-120].jpg": open the batch list with every address.
                     var links = BatchPattern.Expand(url).Where(u => FileNames.IsHttpUrl(u, out _))
-                        .Select(u => new AddRequest { Url = u, Referrer = _template.Referrer, UserAgent = _template.UserAgent, Folder = folder }).ToList();
+                        .Select(u => new AddRequest { Url = u, Referrer = _template.Referrer, UserAgent = _template.UserAgent, Folder = folder, BrowserId = _browser.Id, BrowserOnly = _through?.IsChecked == true }).ToList();
                     if (links.Count == 0) { Ui.Info(this, Loc.T("InvalidUrl")); return; }
                     new AddDownloadWindow(_app, links).ShowAndActivate();
                     Close();
@@ -479,6 +516,9 @@ internal sealed class AddDownloadWindow : PdmWindow
                     Referrer = string.IsNullOrWhiteSpace(_referrer.Text) ? null : _referrer.Text.Trim(),
                     PageUrl = _template.PageUrl,
                     UserAgent = _template.UserAgent,
+                    BrowserId = _browser.Id,
+                    ViaBrowser = url == _byBrowser,
+                    BrowserOnly = _through?.IsChecked == true,
                     // Cookies only belong to the link they came with.
                     Cookies = url == _template.Url ? _template.Cookies : null,
                     // A video job (e.g. "download again" from the history) stays a video job with its quality choices.
@@ -488,7 +528,7 @@ internal sealed class AddDownloadWindow : PdmWindow
                     StartNow = startNow,
                     QueueId = SelectedQueue(),
                     SizeHint = url == _template.Url ? _template.SizeHint : -1,
-                    ContentType = _template.ContentType,
+                    ContentType = url == _template.Url ? _template.ContentType : null,
                     ExpectedSha256 = string.IsNullOrWhiteSpace(_sha.Text) ? null : _sha.Text.Trim(),
                 };
                 if (req.ExpectedSha256 != null && (req.ExpectedSha256.Replace(" ", "").Length != 64 || !req.ExpectedSha256.Replace(" ", "").All(Uri.IsHexDigit)))

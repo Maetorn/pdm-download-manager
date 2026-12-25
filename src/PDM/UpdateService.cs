@@ -14,7 +14,7 @@ namespace PDM;
 
 /// <summary>
 /// Automatic updates from the project's GitHub releases: checks a few minutes after start and every 6 hours,
-/// downloads PDM.exe next to the running exe, checks its SHA-256, and swaps it in when no download is running.
+/// downloads PDM.exe next to the running exe, checks its SHA-256, and swaps it in when that disturbs nothing.
 /// A running exe cannot be overwritten but can be renamed, so: PDM.exe → PDM.exe.old, new file → PDM.exe,
 /// start the new exe (it waits for this process to exit), exit. The new instance deletes PDM.exe.old.
 /// </summary>
@@ -24,8 +24,15 @@ internal sealed class UpdateService
     private readonly DispatcherTimer _checkTimer = new() { Interval = TimeSpan.FromMinutes(3) };
     private readonly DispatcherTimer _idleTimer = new() { Interval = TimeSpan.FromMinutes(1) };
     private readonly DispatcherTimer _toolsTimer = new() { Interval = TimeSpan.FromMinutes(5) };
+    /// <summary>While something downloads, updates wait this long before they look again: they are large and would take a part
+    /// of the line.</summary>
+    private static readonly TimeSpan Later = TimeSpan.FromMinutes(10);
+    private const int MaxPostponed = 6 * 6; // six hours; then the update comes anyway
+    private int _postponed;
     private bool _toolsBusy;
     private bool _busy;
+    /// <summary>The window in which "Check now" was pressed, and where it shows how the check is going.</summary>
+    private (Window? Owner, Action<string>? Status)? _asked;
     private (UpdateInfo Info, string Path)? _pending;
 
     public UpdateService(PdmApp app)
@@ -33,23 +40,25 @@ internal sealed class UpdateService
         _app = app;
         _checkTimer.Tick += async (_, _) =>
         {
-            _checkTimer.Interval = TimeSpan.FromHours(6);
-            if (_app.Settings.AutoUpdate) await CheckAsync(interactive: false);
+            var wait = _app.Manager.IsBusy && _postponed < MaxPostponed;
+            _postponed = wait ? _postponed + 1 : 0;
+            _checkTimer.Interval = wait ? Later : TimeSpan.FromHours(6);
+            if (!wait && _app.Settings.AutoUpdate) await CheckAsync(interactive: false);
         };
         _idleTimer.Tick += (_, _) => TryApplyPending();
         _toolsTimer.Tick += async (_, _) =>
         {
-            _toolsTimer.Interval = TimeSpan.FromHours(12);
-            await UpdateToolsAsync();
+            var inUse = _app.Manager.Items.Any(i => i.Kind == PDM.Core.Models.DownloadKind.Video && i.IsActive) || _app.Manager.HasFileWork;
+            _toolsTimer.Interval = inUse ? Later : TimeSpan.FromHours(12);
+            if (!inUse) await UpdateToolsAsync();
         };
     }
 
-    /// <summary>Keeps yt-dlp current (YouTube changes often). Skipped while a video job is using it.</summary>
+    /// <summary>Keeps yt-dlp current (YouTube changes often).</summary>
     private async Task UpdateToolsAsync()
     {
         var tools = _app.Manager.Tools;
         if (_toolsBusy || !tools.HasYtDlp) return;
-        if (_app.Manager.Items.Any(i => i.Kind == PDM.Core.Models.DownloadKind.Video && i.IsActive)) return;
         _toolsBusy = true;
         try
         {
@@ -94,28 +103,37 @@ internal sealed class UpdateService
     /// <summary>Looks for a newer release; downloads it; installs when idle (or asks, when interactive).</summary>
     public async Task CheckAsync(bool interactive, Window? owner = null, Action<string>? status = null)
     {
+        void Say(string text) => _asked?.Status?.Invoke(text);
+        if (interactive)
+        {
+            _asked = (owner, status); // also when the automatic check is at work: from now on it reports to this window
+            Say(Loc.T("UpdChecking"));
+        }
         if (_busy) return;
         var exe = CurrentExe;
         if (exe == null || StagedPath is not { } staged) return;
         _busy = true;
         try
         {
-            status?.Invoke(Loc.T("UpdChecking"));
             var info = await Task.Run(() => UpdateClient.CheckAsync(AppPaths.Version, CancellationToken.None));
             if (info == null)
             {
-                status?.Invoke(Loc.F("UpdUpToDate", AppPaths.Version));
+                Say(Loc.F("UpdUpToDate", AppPaths.Version));
                 return;
             }
-            Log.Info($"Update {info.Version} found");
-            var progress = new Progress<double>(p => status?.Invoke(Loc.F("UpdDownloading", info.Version, p)));
-            await Task.Run(() => UpdateClient.DownloadAsync(info, staged, progress, CancellationToken.None));
-            _pending = (info, staged);
-            status?.Invoke(Loc.F("UpdReady", info.Version));
-            if (interactive)
+            if (_pending?.Info.Version != info.Version || !File.Exists(staged)) // otherwise it only waits for a good moment
             {
-                if (Ui.Confirm(owner, Loc.F("UpdAskRestart", info.Version), "PDM")) await ApplyAsync();
-                else _idleTimer.Start();
+                Log.Info($"Update {info.Version} found");
+                _pending = null;
+                var progress = new Progress<double>(p => Say(Loc.F("UpdDownloading", info.Version, p)));
+                await Task.Run(() => UpdateClient.DownloadAsync(info, staged, progress, CancellationToken.None));
+                _pending = (info, staged);
+            }
+            Say(Loc.F("UpdReady", info.Version));
+            if (_asked is { } asked)
+            {
+                if (Ui.Confirm(asked.Owner, Loc.F("UpdAskRestart", info.Version), "PDM")) await ApplyAsync(asked: true);
+                else if (_app.Settings.AutoUpdate) _idleTimer.Start(); // not now: when it disturbs nothing
             }
             else
             {
@@ -126,28 +144,29 @@ internal sealed class UpdateService
         catch (HttpRequestException ex) when (ex.StatusCode is System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.TooManyRequests)
         {
             Log.Warn("Update check: GitHub rate limit");
-            status?.Invoke(Loc.T("UpdBusy"));
+            Say(Loc.T("UpdBusy"));
         }
         catch (Exception ex)
         {
             Log.Error("Update failed", ex);
-            status?.Invoke(Loc.F("UpdFailed", ex.Message));
+            Say(Loc.F("UpdFailed", ex.Message));
         }
         finally
         {
             _busy = false;
+            _asked = null;
         }
     }
 
-    /// <summary>Installs the staged update only while nothing is downloading.</summary>
+    /// <summary>Installs the staged update when that disturbs nothing.</summary>
     private void TryApplyPending()
     {
-        if (_pending == null || _app.Manager.ActiveCount > 0) return;
+        if (_pending == null || !_app.MayRestart) return;
         _idleTimer.Stop();
-        _ = ApplyAsync();
+        _ = ApplyAsync(asked: false);
     }
 
-    private async Task ApplyAsync()
+    private async Task ApplyAsync(bool asked)
     {
         if (_pending is not { } p || CurrentExe is not { } exe) return;
         var old = exe + ".old";
@@ -176,7 +195,10 @@ internal sealed class UpdateService
             psi.ArgumentList.Add("--wait-pid");
             psi.ArgumentList.Add(Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
             psi.ArgumentList.Add("--updated");
+            // The window comes back as it was, and by itself never in front of what the user is doing.
             if (!_app.Main.IsVisible) psi.ArgumentList.Add("--tray");
+            else if (_app.Main.WindowState == WindowState.Minimized) psi.ArgumentList.Add("--minimized");
+            if (!asked) psi.ArgumentList.Add("--background");
             Process.Start(psi);
         }
         catch (Exception ex)

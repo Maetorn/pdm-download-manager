@@ -39,6 +39,23 @@ internal static class FakeYtDlp
 
     private static string LogFile(string dir) => Path.Combine(dir, "calls.log");
 
+    /// <summary>These pages are really asked for, over the way PDM gave this process; what goes wrong is told as yt-dlp does.</summary>
+    private static string? Fetch(string url, bool checkCertificate)
+    {
+        using var handler = new HttpClientHandler();
+        if (!checkCertificate) handler.ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
+        if (Environment.GetEnvironmentVariable("HTTPS_PROXY") is { Length: > 0 } proxy && new Uri(proxy) is { UserInfo.Length: > 0 } address)
+            handler.Proxy = new System.Net.WebProxy(address.GetLeftPart(UriPartial.Authority).Replace(address.UserInfo + "@", "")) { Credentials = new System.Net.NetworkCredential(address.UserInfo.Split(':')[0], address.UserInfo.Split(':')[1]) };
+        else handler.UseProxy = false;
+        using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(20) };
+        try
+        {
+            using var answer = http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead).Result;
+            return answer.IsSuccessStatusCode ? null : $"[generic] Unable to download webpage: HTTP Error {(int)answer.StatusCode}: {answer.ReasonPhrase} (caused by <HTTPError {(int)answer.StatusCode}: {answer.ReasonPhrase}>)";
+        }
+        catch (AggregateException ex) { return $"[generic] Unable to download webpage: {ex.InnerException!.Message} (caused by TransportError('{ex.InnerException.Message}'))"; }
+    }
+
     public static int Run(string[] args)
     {
         var dir = Path.GetDirectoryName(Environment.ProcessPath)!;
@@ -59,8 +76,10 @@ internal static class FakeYtDlp
         }
         else if (url.Contains("instagram.com") && !call.Cookies) error = "[Instagram] abc: Requested content is not available, rate-limit reached or login required";
         else if (url.Contains("down.example")) error = "[generic] Unable to download webpage: [WinError 10061] No connection could be made because the target machine actively refused it (caused by TransportError('[WinError 10061] …'))";
-        else if (url.Contains("geo.example")) error = "[site] 1: This video is not available from your location due to geo restriction";
+        else if (url.Contains("geo.example") || url.Contains("needs=country")) error = "[site] 1: This video is not available from your location due to geo restriction";
         else if (url.Contains("unknown.example")) error = "Unsupported URL: " + url;
+        else if (url.Contains("needs=login")) error = "[site] 1: Sign in to watch this video";
+        else if (url.Contains(".test/") || url.Contains("mode=vpn")) error = Fetch(url, checkCertificate: !args.Contains("--no-check-certificates"));
         if (error != null)
         {
             Console.Error.WriteLine("ERROR: " + error);
@@ -70,7 +89,7 @@ internal static class FakeYtDlp
         var ownName = call.After("-o")?.StartsWith("video", StringComparison.Ordinal) == true;
         if (call.Json)
         {
-            var direct = url.StartsWith("http://127.0.0.1", StringComparison.Ordinal);
+            var direct = url.StartsWith("http://127.0.0.1", StringComparison.Ordinal) || url.StartsWith("http://blocked.test", StringComparison.Ordinal);
             Console.WriteLine(JsonSerializer.Serialize(new Dictionary<string, object?>
             {
                 ["_type"] = "video", ["title"] = "video", ["duration"] = 5, ["extractor_key"] = "X", ["webpage_url"] = url, ["height"] = 720,

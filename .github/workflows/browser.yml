@@ -1,0 +1,58 @@
+# PDM with a real browser: Edge, which is part of the Windows runner, with PDM's extension in it and a local server that
+# plays the internet. First the extension with PDM's helper program, pipe and engine; then the finished program from setup
+# to uninstall, its windows operated from outside like a user does, and the updates from the newest release and to it.
+# Runs by hand, and on pushes to work branches; "main" only gets what has been tested there.
+name: browser
+
+on:
+  workflow_dispatch:
+  push:
+    branches-ignore: [main, ui-tour-results]
+    paths: ['src/**', 'extension/**', 'tests/**', 'build.ps1', '.github/workflows/browser.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  edge:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build PDM and the tests
+        shell: powershell
+        run: |
+          .\build.ps1 -SkipTests
+          dotnet build tests\PDM.Tests\PDM.Tests.csproj -c Release
+          exit $LASTEXITCODE
+
+      - name: The extension in Edge
+        shell: powershell
+        run: |
+          $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+          Write-Host "Edge $((Get-Item $edge).VersionInfo.ProductVersion)"
+          dotnet run --no-build --project tests\PDM.Tests\PDM.Tests.csproj -c Release -- "--browser=$edge" build\host\PDM.NativeHost.exe
+          exit $LASTEXITCODE
+
+      - name: Get the newest release
+        if: success() || failure()
+        continue-on-error: true # without one the updates are not tested
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download --repo $env:GITHUB_REPOSITORY --pattern PDM-Setup.exe --dir published
+
+      - name: The finished PDM with Edge, from setup to uninstall, and its updates
+        if: success() || failure()
+        shell: powershell
+        run: |
+          $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+          dotnet run --no-build --project tests\PDM.Tests\PDM.Tests.csproj -c Release -- "--browser=$edge" --app=dist\PDM-Setup.exe --published=published\PDM-Setup.exe
+          exit $LASTEXITCODE

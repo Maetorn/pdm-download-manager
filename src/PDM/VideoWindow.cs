@@ -44,6 +44,10 @@ internal sealed class VideoWindow : PdmWindow
     private readonly string? _stream;
     private readonly string _streamPage;
     private bool _ownTitle, _settingTitle;
+    private readonly WindowBrowser _browser;
+    private readonly CheckBox? _through;
+    /// <summary>The page that was looked up through the browser: it is the one to fetch the video, too.</summary>
+    private string? _byBrowser;
 
     public VideoWindow(PdmApp app, VideoMessage video)
     {
@@ -53,6 +57,7 @@ internal sealed class VideoWindow : PdmWindow
         _referrer = FileNames.IsHttpUrl(video.Referrer, out _) ? video.Referrer : null;
         _stream = FoundMedia.StreamFor(video);
         _streamPage = video.PageUrl;
+        _browser = new WindowBrowser(app, this, video.BrowserId);
         var media = video.Media;
         Title = Loc.T("VideoTitle");
         Width = 640;
@@ -137,6 +142,11 @@ internal sealed class VideoWindow : PdmWindow
         folderRow.Children.Add(browse);
         folderRow.Children.Add(_folder);
         root.Children.Add(Ui.Field(Loc.T("SaveTo"), folderRow, 110));
+        if (Ui.ThroughBrowser(app.Settings, false) is { } through)
+        {
+            through.Click += (_, _) => _byBrowser = null;
+            root.Children.Add(_through = through);
+        }
         root.Children.Add(_info);
         root.Children.Add(_progress);
 
@@ -206,8 +216,11 @@ internal sealed class VideoWindow : PdmWindow
         try
         {
             var cookies = _app.Settings.AcceptBrowserCookies ? _cookies : null;
-            var info = await Task.Run(() => YtDlpRunner.GetInfoAsync(_app.Manager.Tools, url, playlist: true, cts.Token, cookies, _referrer), cts.Token);
+            var route = _browser.Route(url == _byBrowser, _through?.IsChecked == true, waiting => _info.Text = Loc.T(waiting ? "BrowserWaitHint" : "Analyzing"), cts.Token);
+            var info = await Task.Run(() => YtDlpRunner.GetInfoAsync(_app.Manager.Tools, url, playlist: true, cts.Token, cookies, _referrer, route), cts.Token);
             if (cts.IsCancellationRequested) return;
+            _browser.Keep(route);
+            _byBrowser = route is { InUse: true } ? url : null;
             _videoInfo = info;
             if (string.IsNullOrWhiteSpace(_title.Text))
             {
@@ -219,15 +232,26 @@ internal sealed class VideoWindow : PdmWindow
             _playlist.Visibility = info.IsPlaylist ? Visibility.Visible : Visibility.Collapsed;
             _info.Text = info.IsPlaylist ? Loc.F("Playlist", info.PlaylistCount) :
                 (info.Duration is { } d ? TimeSpan.FromSeconds(d).ToString(d >= 3600 ? @"h\:mm\:ss" : @"m\:ss", CultureInfo.InvariantCulture) : "") + (info.Extractor != null ? "  ·  " + info.Extractor : "");
+            if (route is { InUse: true }) _info.Text += "  ·  " + Loc.Via(route.Client);
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
             if (cts != _cts) return;
             var outcome = (ex as VideoException)?.Outcome;
+            if (outcome?.Error == DownloadErrorKind.Browser) { _info.Text = Loc.T("NoBrowser"); return; }
             _info.Text = Loc.ErrorText(outcome?.ErrorCode ?? (ex is TimeoutException ? "network" : "unknown:" + ex.Message));
             if (outcome != null && StreamForPage() != null && VideoErrors.WorthAnotherTry(outcome)) _info.Text += "\n" + Loc.T("StreamInstead");
         }
+    }
+
+    /// <summary>An entry for the list that takes the way into the internet this window has found, or the one chosen here.</summary>
+    private DownloadItem Add(AddRequest request)
+    {
+        request.BrowserId = _browser.Id;
+        request.ViaBrowser = _byBrowser != null && request.PageUrl == _byBrowser;
+        request.BrowserOnly = _through?.IsChecked == true;
+        return _app.Manager.Add(request);
     }
 
     /// <summary>The stream belongs to the page it was found on, not to another address typed in here.</summary>
@@ -292,7 +316,7 @@ internal sealed class VideoWindow : PdmWindow
                 // HLS/DASH: the file is a playlist of small pieces; yt-dlp + FFmpeg join them into one video.
                 var container = _container.SelectedItem as string ?? "mp4";
                 var title = string.IsNullOrWhiteSpace(_title.Text) ? (FileNames.FromUrl(page) ?? "video") : _title.Text.Trim();
-                last = _app.Manager.Add(new AddRequest
+                last = Add(new AddRequest
                 {
                     Kind = DownloadKind.Video,
                     Url = m.Url,
@@ -313,7 +337,7 @@ internal sealed class VideoWindow : PdmWindow
                 var typed = FileNames.FromTitle(_title.Text, "video");
                 name = typed + (typed.EndsWith(ext, StringComparison.OrdinalIgnoreCase) ? "" : ext);
             }
-            last = _app.Manager.Add(new AddRequest
+            last = Add(new AddRequest
             {
                 Url = m.Url,
                 FileName = string.IsNullOrWhiteSpace(name) ? null : name,
@@ -356,7 +380,7 @@ internal sealed class VideoWindow : PdmWindow
         var ext = audio ? ".m4a" : "." + (string.IsNullOrEmpty(options.Container) ? "mp4" : options.Container);
         try
         {
-            var item = _app.Manager.Add(new AddRequest
+            var item = Add(new AddRequest
             {
                 Kind = DownloadKind.Video,
                 Url = url,

@@ -82,14 +82,28 @@ internal static class UiTour
             Url = "https://cdn.example.org/tools/setup-tool-x64.exe", FileName = "setup-tool-x64.exe", Folder = folder,
             TotalBytes = 48_000_000, Status = DownloadStatus.Paused, QueueId = QueueInfo.MainId,
         };
-        foreach (var it in new[] { later, failed, paused, done }) app.Manager.Items.Insert(0, it);
+        // Two that go through the browser: one works, one waits because it is closed.
+        const string opera = "opera-0123456789abcdef";
+        var relayed = new DownloadItem
+        {
+            Url = "https://media.example.net/music/live-concert-2025.flac", FileName = "live-concert-2025.flac", Folder = folder,
+            TotalBytes = 734_003_200, DownloadedBytes = 412_000_000, Status = DownloadStatus.Downloading, SupportsResume = true,
+            ActiveConnections = 4, Speed = 5_400_000, ViaBrowser = true, ByBrowser = true, BrowserId = opera,
+        };
+        var waiting = new DownloadItem
+        {
+            Url = "https://media.example.net/films/nature-documentary.mkv", FileName = "nature-documentary.mkv", Folder = folder,
+            TotalBytes = 2_254_857_830, DownloadedBytes = 201_000_000, Status = DownloadStatus.Connecting, StatusDetail = "browser", SupportsResume = true,
+            BrowserOnly = true, ByBrowser = true, BrowserId = opera,
+        };
+        foreach (var it in new[] { later, failed, paused, waiting, relayed, done }) app.Manager.Items.Insert(0, it);
 
         app.ShowMain();
         await Shot(app.Main, "main");
         ContextMenu? opened = null;
         EventManager.RegisterClassHandler(typeof(ContextMenu), ContextMenu.OpenedEvent, new RoutedEventHandler((s, _) => opened = (ContextMenu)s));
         var grid = Descendants(app.Main).OfType<DataGrid>().First();
-        grid.SelectedItem = paused;
+        grid.SelectedItem = relayed;
         await Menu(() => { grid.ContextMenu!.PlacementTarget = grid; grid.ContextMenu.IsOpen = true; }, () => opened, "menu-list");
         var more = Descendants(app.Main).OfType<Button>().Last(b => b.ToolTip as string == Loc.T("More"));
         await Menu(() => typeof(MainWindow).GetMethod("ShowMoreMenu", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(app.Main, [more]), () => opened, "menu-more");
@@ -101,6 +115,9 @@ internal static class UiTour
         add.Show();
         await Shot(add, "add", 2500); // the address check answers (404 from example.org)
         await Modal(() => typeof(AddDownloadWindow).GetMethod("AskDuplicate", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(add, [done]), "add-duplicate");
+        Descendants(add).OfType<Expander>().First().IsExpanded = true;
+        await Idle();
+        await ThroughBrowser(add, "add-browser");
         add.Close();
 
         var batch = new AddDownloadWindow(app, Enumerable.Range(1, 3).Select(i => new AddRequest { Url = $"https://download.example.org/photos/holiday-{i:000}.jpg" }).ToList());
@@ -116,6 +133,9 @@ internal static class UiTour
         {
             tabs.SelectedIndex = i;
             await Shot(settings, "settings-" + i, 400);
+            if (Descendants(tabs).OfType<ScrollViewer>().FirstOrDefault(v => v is { IsVisible: true, ScrollableHeight: > 8, TemplatedParent: null }) is not { } page) continue;
+            page.ScrollToEnd();
+            await Shot(settings, $"settings-{i}-end", 200);
         }
         tabs.SelectedIndex = 3; // site logins
         await Idle();
@@ -130,14 +150,31 @@ internal static class UiTour
 
         await ShowShot(new VideoWindow(app, new VideoMessage("https://www.youtube.com/watch?v=aqz-KE-bpKQ", "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film",
             [new MediaLink("https://cdn.example.org/media/big-buck-bunny-1080p.mp4", "video/mp4", 52_428_800, "1080p")], null, null)), "video");
-        await ShowShot(new GrabberWindow(app, "https://example.org/downloads/"), "grabber");
+        var grabber = new GrabberWindow(app, "https://example.org/downloads/");
+        grabber.Show();
+        await Shot(grabber, "grabber");
+        await ThroughBrowser(grabber, "grabber-browser", start: true);
+        grabber.Close();
         await ShowShot(new DetailsWindow(app, paused), "details");
         await ShowShot(new ProgressWindow(app, paused), "progress");
+        await ShowShot(new ProgressWindow(app, relayed), "progress-browser");
+        await ShowShot(new DetailsWindow(app, waiting), "details-waiting");
         await ShowShot(new CompleteWindow(app, done), "complete");
         await ShowShot(new ConvertWindow(app, [done], ConvertTarget.Mp3), "convert", 800);
         await ShowShot(new CountdownWindow(app, PostQueueAction.Sleep), "countdown");
         await ShowShot(new ExtensionGuideWindow(), "extension-guide");
         await ShowShot(new SetupWindow(), "setup");
+    }
+
+    /// <summary>"Download through the browser" in a window, while none is connected: it has to say what to do.</summary>
+    private static async Task ThroughBrowser(Window w, string name, bool start = false)
+    {
+        var box = Descendants(w).OfType<CheckBox>().First(b => b.Content is TextBlock t ? t.Text == Loc.T("ThroughBrowser") : b.Content as string == Loc.T("ThroughBrowser"));
+        box.IsChecked = true;
+        box.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        if (start) Descendants(w).OfType<Button>().First(b => b.IsDefault).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        await Shot(w, name, 2000);
+        if (!Descendants(w).OfType<TextBlock>().Any(t => t.IsVisible && t.Text == Loc.T("BrowserWaitHint"))) Report.AppendLine(name + "\tNO NOTE\tthat the browser is waited for");
     }
 
     private static async Task ShowShot(Window w, string name, int waitMs = 500)

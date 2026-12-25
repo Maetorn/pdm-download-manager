@@ -78,7 +78,7 @@ internal sealed class ProgressWindow : PdmWindow
     private readonly PdmApp _app;
     private readonly DownloadItem _item;
     private readonly TextBlock _url = new() { TextTrimming = TextTrimming.CharacterEllipsis };
-    private readonly TextBlock _status = new() { FontWeight = FontWeights.SemiBold };
+    private readonly TextBlock _status = new() { FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock _size = new();
     private readonly TextBlock _downloaded = new();
     private readonly TextBlock _speed = new();
@@ -240,12 +240,7 @@ internal sealed class ProgressWindow : PdmWindow
         if (i.Status == DownloadStatus.Completed || !_app.Manager.Items.Contains(i)) { Close(); return; }
         if (WindowState == WindowState.Minimized) return; // only the title (the taskbar shows it)
         _url.Text = FileNames.Redact(i.FinalUrl ?? i.Url);
-        _status.Text = i.Status switch
-        {
-            DownloadStatus.Error => Loc.ErrorText(i.Error),
-            DownloadStatus.Downloading when i.ActiveConnections > 0 => $"{Loc.T("StDownloading")} ({Loc.F("ActiveConnections", i.ActiveConnections)})",
-            _ => Loc.StatusText(i.Status),
-        };
+        _status.Text = Loc.StatusText(i, full: true);
         if (_shownError != (i.Status == DownloadStatus.Error))
         {
             _shownError = i.Status == DownloadStatus.Error;
@@ -283,8 +278,8 @@ internal sealed class ProgressWindow : PdmWindow
                 var done = Math.Max(0, Math.Min(s.Position, s.End + 1) - s.Start);
                 var info = s.IsDone ? Loc.T("StCompleted")
                     : !running ? Loc.StatusText(i.Status == DownloadStatus.Error ? DownloadStatus.Error : DownloadStatus.Paused)
+                    : i.StatusDetail is "retry" or "browser" ? Loc.StatusText(i)
                     : i.Status == DownloadStatus.Connecting ? Loc.T("StConnecting")
-                    : i.StatusDetail == "retry" ? Loc.T("StRetry")
                     : Loc.T("ConnReceiving");
                 lines.Add((Ui.Size(done), info));
             }
@@ -294,6 +289,7 @@ internal sealed class ProgressWindow : PdmWindow
             // Single stream (no ranges) or a yt-dlp job.
             var info = i.StatusDetail switch
             {
+                "browser" => Loc.T("StBrowser"),
                 "merge" => Loc.T("StMerge"),
                 "convert" => Loc.T("StConvert"),
                 "retry" => Loc.T("StRetry"),

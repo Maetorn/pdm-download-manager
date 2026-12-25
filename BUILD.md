@@ -22,7 +22,7 @@ What it does:
 
 1. Draws the icons with `tools\make-icons.ps1` if any are missing.
 2. Publishes `src\PDM.NativeHost` compiled to machine code (NativeAOT) to `build\host\PDM.NativeHost.exe`.
-3. Zips `extension\opera` to `build\extension.zip` and packs the Firefox add-on (`extension\firefox\manifest.json` + the same files) to `build\firefox.xpi`; with `AMO_JWT_ISSUER`/`AMO_JWT_SECRET` set it is signed by Mozilla (unlisted).
+3. Zips `extension\opera` to `build\extension.zip` and packs the Firefox add-on (`extension\firefox\manifest.json` + the same files without `relay.js`, which Firefox cannot use) to `build\firefox.xpi`; with `AMO_JWT_ISSUER`/`AMO_JWT_SECRET` set it is signed by Mozilla (unlisted).
 4. Builds and runs `tests\PDM.Tests` (console runner with its own local HTTP server), passing the host exe so the native-host tests run too. A failing test stops the build.
 5. Publishes `src\PDM` (Release, self-contained, single file). The host exe, the extension zip and the Firefox add-on are embedded as resources.
 6. Copies the results to `dist\`: `PDM.exe`, `PDM-Setup.exe` (same file; the name starts setup mode), `PDM.exe.sha256` (used by the updater), `extension\opera`, `extension\firefox\pdm-firefox.xpi`. SHA-256 of each file is printed.
@@ -45,6 +45,7 @@ What it does:
 | *(exe name contains "Setup")* or `--install` | Setup window |
 | `--uninstall` | Uninstall (asks first) |
 | `--tray` | Start hidden in the tray |
+| `--minimized`, `--background` | Start minimized; start without coming to the front (after an automatic update) |
 | `--exit` | Ask the running instance to exit |
 | `<http(s) URL> …` | Add download(s); forwarded to the running instance if there is one |
 
@@ -61,6 +62,26 @@ The tests also run there (`dotnet run --project tests/PDM.Tests`). A few need Wi
 rules) and a few need a tool that may be missing (FFmpeg, the native host exe, a script as yt-dlp on Linux only). The
 runner reports those as **skipped**, separately from passed and failed; they are not counted as passes. CI runs
 almost all of them on Windows (the Linux-only script test and the FFmpeg conversion are skipped there).
+
+## Tests with a real browser
+
+`--browser=<path of the browser>` runs the 12 tests of downloads through the browser with the real extension: they start the
+browser without a window, with a profile of their own, load the extension from a temporary folder and let it fetch from the
+test's local server. The browser must accept `--load-extension` (Edge and Chromium do; Chrome itself no longer does). On
+Windows the tests point the browsers at the helper program they are given and put the old entry back at the end.
+
+```bash
+dotnet run --project tests/PDM.Tests -- --browser=/usr/bin/chromium                                # Linux
+dotnet run --project tests\PDM.Tests -- "--browser=C:\...\msedge.exe" build\host\PDM.NativeHost.exe  # Windows
+```
+
+With `--app=dist\PDM-Setup.exe` in place of the helper's path, 13 tests operate the finished program instead, from setup to
+uninstall. With `--published=<PDM-Setup.exe of the newest release>` two more follow: the update from that release to this
+version while a download runs, and the update from this version to that release through "Check now". They use the folders and
+registry entries of the account they run in and therefore refuse to start where PDM is installed or was used before; they are
+meant for build servers.
+
+`.github/workflows/browser.yml` runs both with the Edge that is part of the Windows runner, on every change of the code.
 
 ## Screenshots of every window (CI)
 

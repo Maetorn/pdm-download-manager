@@ -58,6 +58,7 @@ internal static class Ui
         var b = new Button { Content = sp, Padding = new Thickness(8, 6, 8, 4), Margin = new Thickness(2), MinWidth = 64, BorderThickness = new Thickness(0), ToolTip = caption };
         b.SetResourceReference(Control.BackgroundProperty, Theme.Panel);
         b.SetResourceReference(Control.BorderBrushProperty, Theme.Panel);
+        System.Windows.Automation.AutomationProperties.SetName(b, caption); // screen readers would only say "button"
         b.Click += click;
         return b;
     }
@@ -86,6 +87,18 @@ internal static class Ui
 
     public static CheckBox Check(string text, bool value) =>
         new() { Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap }, IsChecked = value, Margin = new Thickness(0, 4, 0, 4) };
+
+    /// <summary>A tooltip of whole sentences: wraps instead of running across the screen.</summary>
+    public static TextBlock Tip(string text) => new() { Text = text, TextWrapping = TextWrapping.Wrap, MaxWidth = 400 };
+
+    /// <summary>"Download through the browser", for windows with one link; null when the setting decides for every download.</summary>
+    public static CheckBox? ThroughBrowser(PDM.Core.Models.AppSettings settings, bool value)
+    {
+        if (settings.BrowserRoute != PDM.Core.Relay.BrowserRoute.Auto) return null;
+        var box = Check(Loc.T("ThroughBrowser"), value);
+        box.ToolTip = Tip(Loc.T("ThroughBrowserTip"));
+        return box;
+    }
 
     public static Border Card(UIElement child, Thickness? margin = null)
     {

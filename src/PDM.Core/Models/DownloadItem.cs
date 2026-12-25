@@ -79,6 +79,7 @@ public sealed class DownloadItem : INotifyPropertyChanged
     private int _speedLimitKBps;
     private string? _queueId;
     private DateTime? _retryAt;
+    private bool _byBrowser;
 
     public Guid Id { get; set; } = Guid.NewGuid();
 
@@ -142,6 +143,17 @@ public sealed class DownloadItem : INotifyPropertyChanged
     /// <summary>Browser cookies for this download, DPAPI-encrypted (current user). Removed when the download finishes.</summary>
     public string? ProtectedCookies { get; set; }
 
+    /// <summary>The browser that handed this over and can fetch it in PDM's place; null = none, or one that cannot.</summary>
+    public string? BrowserId { get; set; }
+
+    /// <summary>PDM's own connection cannot get this one, the browser's can.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ViaBrowser { get; set; }
+
+    /// <summary>The user wants this one to go through the browser, whether PDM could get it itself or not.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool BrowserOnly { get; set; }
+
     public VideoOptions? Video { get; set; }
 
     /// <summary>Expected SHA-256 given by the user; checked after completion when set.</summary>
@@ -162,6 +174,8 @@ public sealed class DownloadItem : INotifyPropertyChanged
     [JsonIgnore] public TimeSpan? Eta { get => _eta; set => Set(ref _eta, value); }
     [JsonIgnore] public int ActiveConnections { get => _activeConnections; set => Set(ref _activeConnections, value); }
     [JsonIgnore] public string? StatusDetail { get => _statusDetail; set => Set(ref _statusDetail, value); }
+    /// <summary>The browser fetches it right now (<see cref="BrowserId"/>).</summary>
+    [JsonIgnore] public bool ByBrowser { get => _byBrowser; set => Set(ref _byBrowser, value); }
 
     [JsonIgnore] public string FullPath => string.IsNullOrEmpty(Folder) || string.IsNullOrEmpty(FileName) ? "" : Path.Combine(Folder, FileName);
     [JsonIgnore] public string TempPath => FullPath + ".pdmdl";

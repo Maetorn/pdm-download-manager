@@ -12,11 +12,13 @@ namespace PDM.Core.Ipc;
 public sealed class PipeServer : IDisposable
 {
     private readonly string _name;
-    private readonly Func<byte[], Task<byte[]>> _handler;
+    private readonly Func<byte[], Stream, CancellationToken, Task<byte[]?>> _handler;
     private readonly CancellationTokenSource _cts = new();
     private bool _first = true;
 
-    public PipeServer(string name, Func<byte[], Task<byte[]>> handler)
+    /// <param name="handler">Gets a request and returns the answer; or it keeps the whole connection for itself until it is
+    /// done with it (it gets the stream for that) and returns null.</param>
+    public PipeServer(string name, Func<byte[], Stream, CancellationToken, Task<byte[]?>> handler)
     {
         _name = name;
         _handler = handler;
@@ -103,20 +105,21 @@ public sealed class PipeServer : IDisposable
         using (server)
         using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
         {
-            timeout.CancelAfter(TimeSpan.FromSeconds(60));
+            timeout.CancelAfter(TimeSpan.FromSeconds(60)); // a handler that keeps the connection is not bound to it
             try
             {
                 while (server.IsConnected)
                 {
                     var request = await PipeFraming.ReadAsync(server, timeout.Token).ConfigureAwait(false);
                     if (request == null) break;
-                    byte[] response;
-                    try { response = await _handler(request).ConfigureAwait(false); }
+                    byte[]? response;
+                    try { response = await _handler(request, server, token).ConfigureAwait(false); }
                     catch (Exception ex)
                     {
                         Log.Error("IPC handler failed", ex);
                         response = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"internal\"}");
                     }
+                    if (response == null) break;
                     await PipeFraming.WriteAsync(server, response, timeout.Token).ConfigureAwait(false);
                 }
             }
@@ -126,9 +129,10 @@ public sealed class PipeServer : IDisposable
         }
     }
 
+    /// <summary>May be called more than once.</summary>
     public void Dispose()
     {
-        _cts.Cancel();
+        try { _cts.Cancel(); } catch (ObjectDisposedException) { }
         _cts.Dispose();
     }
 }
