@@ -101,6 +101,8 @@ internal static partial class Program
         await RunAsync("3b Resume after server file changed → restarts from zero", TestChangedOnResume);
         await RunAsync("3c Resume when the server dropped its ETag (same size, new bytes) → restarts, no mix", TestEtagGoneOnResume);
         await RunAsync("3d A web page in place of the file: says so, saves nothing, keeps what is there", TestPageInstead);
+        await RunAsync("3f The unfinished file has become shorter → starts over, SHA-256; one that still holds all it had goes on", TestShortened);
+        await RunAsync("3g The disk does not take what was written → says so, no progress that may not be there, then goes on, SHA-256", TestDiskFails);
         await RunAsync("3e The disk is busy, or a virus scanner has the finished file open → it gets its name all the same, a little later", TestFileInUse);
         await RunAsync("7a Connection drops → retries, hash OK", TestDrops);
         await RunAsync("7b 429 + Retry-After → waits and succeeds", Test429);
@@ -1127,6 +1129,59 @@ internal static partial class Program
         Eq(TestServer.ExpectedSha(size, 2), Sha(p), "new content, not a mix");
     }
 
+    private static async Task TestShortened()
+    {
+        const long size = 16L * 1024 * 1024;
+        using var list = new TestList("shortened");
+        async Task ContinueAsync(string name, Func<DownloadItem, long> length, bool goesOn)
+        {
+            var item = await list.AddHalfAsync($"{_srv.Base}/file/{size}/{name}?mode=slow", size / 4);
+            Assert(item.DownloadedBytes < size, "not finished yet");
+            var had = item.Segments;
+            using (var file = File.OpenWrite(item.PartFile!)) file.SetLength(length(item));
+            _srv.ResetCounters();
+            list.Do(m => m.Resume(item));
+            await list.Reaches(item, DownloadStatus.Completed);
+            if (goesOn) WentOn(had);
+            Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256 of " + name);
+        }
+        static long Filled(DownloadItem item) => item.Segments.Where(s => s.Position > s.Start).Max(s => s.Position);
+        await ContinueAsync("cut.bin", item => Filled(item) - 1, goesOn: false);
+        await ContinueAsync("empty.bin", _ => 0, goesOn: false);
+        await ContinueAsync("enough.bin", Filled, goesOn: true);
+        Eq(0, list.PartialFiles.Length, "nothing left over");
+    }
+
+    private static async Task TestDiskFails()
+    {
+        const long size = 24L * 1024 * 1024;
+        var fails = false;
+        using var list = new TestList("disk-fails", whileFlushing: () => { if (Volatile.Read(ref fails)) throw new IOException("the disk is gone"); });
+        static long Progress(DownloadItem item) => item.Segments.Sum(s => s.Position - s.Start);
+        var item = list.Add($"{_srv.Base}/file/{size}?mode=slow");
+        Assert(await Until(() => item.DownloadedBytes > size / 8, 20), "it runs");
+        list.Do(m => m.SaveNow());
+        var sure = Progress(item);
+        Assert(sure > 0, "some of it is surely there");
+
+        Volatile.Write(ref fails, true);
+        Assert(await Until(() => item.DownloadedBytes > sure + size / 8, 20), "goes on");
+        list.Do(m => m.SaveNow());
+        Eq(sure, Progress(Store.LoadDownloads().Single(i => i.Id == item.Id)), "in the list on the disk");
+        Assert(await Until(() => item.Status == DownloadStatus.Error, 20), "it stops: " + item.Status);
+        Eq("fs", item.Error, "error");
+        Eq(sure, Progress(item), "only what is surely there, although the disk took the rest at the end");
+        Eq(sure, item.DownloadedBytes, "what the list shows");
+
+        Volatile.Write(ref fails, false);
+        var had = item.Segments;
+        _srv.ResetCounters();
+        list.Do(m => m.Resume(item));
+        await list.Reaches(item, DownloadStatus.Completed);
+        WentOn(had);
+        Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256");
+    }
+
     private static async Task TestFileInUse()
     {
         // The last byte arrives while PDM is forcing the file to a busy disk. Windows would keep the file open until that has ended.
@@ -1151,8 +1206,8 @@ internal static partial class Program
         // Something else has it open for some seconds. (Only Windows refuses a new name then.)
         using var list = new TestList("in use");
         var item = list.Add($"{_srv.Base}/file/{size}/scanned.zip?mode=slow");
-        Assert(await Until(() => item.DownloadedBytes > 0, 20), "it runs, too");
-        using (new FileStream(item.PartFile!, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        Assert(await Until(() => list.PartialFiles.Length > 0, 20), "it runs, too"); // not its progress: that is shown twice a second, and the file may be complete by then
+        using (new FileStream(list.PartialFiles[0], FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
         {
             Assert(await Until(() => item.Status is not (DownloadStatus.Connecting or DownloadStatus.Downloading), 20), "loaded");
             await Task.Delay(2500);

@@ -236,7 +236,8 @@ a backup) is tried again, for about two seconds when writing and one when readin
    - When a connection is free, the largest remaining range is split in half (dynamic segmentation).
 3. **Write path:** reads are gathered into one disk write per ≤1 MB or every 250 ms (ArrayPool buffers). On drives that
    cannot leave gaps in a file (exFAT, FAT32) the connections stay within 16 MB pieces close together. Progress is
-   flushed and saved every 30 s.
+   flushed and saved every 30 s. If the disk reports an error, the download stops and only what was confirmed before counts; an
+   unfinished file that is shorter than its saved progress is loaded again from zero.
 4. **Resume:** segment positions are saved. On restart, a changed ETag, Last-Modified or size means the file is
    restarted from zero, always in a new partial file. The old progress leaves the list in the same step in which the new
    file's data enters it: whatever a crash leaves behind fits together.
@@ -496,7 +497,7 @@ PDM can only ask over a connection the extension opened itself, to the host it i
 
 - **Local build:** `powershell -ExecutionPolicy Bypass -File build.ps1`. The output goes to `dist\` (see
   BUILD.md).
-- **Tests:** `tests/PDM.Tests`, a console runner, 112 tests (`--part=1/4` runs every fourth one, `--only=text`
+- **Tests:** `tests/PDM.Tests`, a console runner, 114 tests (`--part=1/4` runs every fourth one, `--only=text`
   those with the text in their name). They cover:
   - file names, bridge validation, Firefox manifests, languages;
   - yt-dlp arguments and format choice, cookies, updater parsing;

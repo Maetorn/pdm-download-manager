@@ -225,28 +225,24 @@ internal sealed class CountdownWindow : PdmWindow
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         var root = new StackPanel { Margin = new Thickness(16) };
         root.Children.Add(text);
+        void End()
+        {
+            timer.Stop();
+            Close();
+            // New work started during the countdown (a browser download, another queue, an archive being unpacked, a
+            // conversion): sleeping or shutting down now would cut it off. The user can still choose the action again later.
+            if (app.Manager.IsBusy) Log.Info("Post-queue action cancelled: PDM got something to do during the countdown");
+            else app.RunPostAction(action);
+        }
         root.Children.Add(Ui.Buttons(
-            Ui.Button(Loc.T("Ok"), (_, _) => { timer.Stop(); Close(); app.RunPostAction(action); }),
+            Ui.Button(Loc.T("Ok"), (_, _) => End()),
             Ui.Button(Loc.T("Cancel"), (_, _) => Close(), isDefault: true, isCancel: true)));
         Content = root;
         timer.Tick += (_, _) =>
         {
-            // New work started during the countdown (a browser download, another queue, an archive being unpacked, a
-            // conversion): sleeping or shutting down now would cut it off. The countdown is cancelled; the user can still
-            // choose the action again later.
-            if (app.Manager.IsBusy)
-            {
-                timer.Stop();
-                Log.Info("Post-queue action cancelled: PDM got something to do during the countdown");
-                Close();
-                return;
-            }
             remaining--;
             text.Text = Loc.F("ShutdownCountdown", remaining, actionText);
-            if (remaining > 0) return;
-            timer.Stop();
-            Close();
-            app.RunPostAction(action);
+            if (remaining <= 0 || app.Manager.IsBusy) End();
         };
         Closed += (_, _) => timer.Stop();
         timer.Start();

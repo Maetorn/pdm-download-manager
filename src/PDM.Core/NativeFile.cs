@@ -26,12 +26,16 @@ internal static class NativeFile
         }
     }
 
+    /// <summary>Forces the file to the disk. An error means that something written earlier may be lost, also when a later call succeeds.</summary>
+    /// <exception cref="IOException">It did not get there.</exception>
     public static void Flush(SafeFileHandle handle)
     {
-        if (handle.IsInvalid || handle.IsClosed) return;
         // The engine is Windows-only; the managed flush keeps it testable elsewhere.
-        if (OperatingSystem.IsWindows()) FlushFileBuffers(handle);
-        else RandomAccess.FlushToDisk(handle);
+        if (!OperatingSystem.IsWindows()) { RandomAccess.FlushToDisk(handle); return; }
+        if (FlushFileBuffers(handle)) return;
+        var error = Marshal.GetLastPInvokeError();
+        if (error is 1 or 50) return; // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED: some network and RAM drives know no such thing
+        throw new IOException(Marshal.GetPInvokeErrorMessage(error), unchecked((int)0x80070000) | error);
     }
 
     /// <summary>How long it is worth waiting for a file: a minute when another program has it open, a moment when Windows says no (it may just

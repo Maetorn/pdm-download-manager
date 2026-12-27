@@ -168,8 +168,45 @@ internal static class UiTour
         using (app.Manager.StartFileWork()) await Task.Delay(3000);
         if (countdown.IsVisible) Report.AppendLine("countdown\tSTAYS OPEN\twhile PDM unpacks or converts");
         countdown.Close();
+        // The same for a click on "OK" in the second before the countdown looks.
+        countdown = new CountdownWindow(app, PostQueueAction.Sleep);
+        countdown.Show();
+        using (app.Manager.StartFileWork())
+        {
+            Click(countdown, "Ok");
+            if (countdown.IsVisible) Report.AppendLine("countdown\tSTAYS OPEN\tafter OK while PDM is busy");
+        }
+        await HandOver(app);
         await ShowShot(new ExtensionGuideWindow(), "extension-guide");
         await ShowShot(new SetupWindow(), "setup");
+    }
+
+    private static void Click(Window w, string key) =>
+        Descendants(w).OfType<Button>().First(b => b.Content as string == Loc.T(key)).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+
+    /// <summary>"Download" is pressed before the browser's download is in the list on the disk: nothing happens until that is known,
+    /// and nothing at all when it cannot be written (the browser then loads the file itself).</summary>
+    private static async Task HandOver(PdmApp app)
+    {
+        foreach (var works in new[] { false, true })
+        {
+            var request = new AddRequest { Url = "https://download.example.org/handed-over.zip", StartNow = false };
+            var pending = app.Manager.AddPending([request]);
+            var saved = new TaskCompletionSource<bool>();
+            var window = new AddDownloadWindow(app, request, pending, saved.Task);
+            window.Show();
+            await Idle();
+            Click(window, "DownloadLater");
+            await Task.Delay(300);
+            if (!window.IsVisible || !app.Manager.Items.Contains(pending[0])) Report.AppendLine("hand-over\tDOES NOT WAIT\tfor the list on the disk");
+            saved.SetResult(works);
+            await Task.Delay(300);
+            var taken = app.Manager.Items.Where(i => i.Url == request.Url && i != pending[0]).ToList();
+            if (taken.Count != (works ? 1 : 0)) Report.AppendLine($"hand-over\t{taken.Count} DOWNLOADS\tsaved: {works}");
+            if (window.IsVisible == works) Report.AppendLine($"hand-over\tWINDOW {(works ? "STAYS OPEN" : "CLOSED ITSELF")}\tsaved: {works}");
+            window.GiveBack();
+            app.Manager.Remove([.. taken, pending[0]], deleteFiles: false);
+        }
     }
 
     /// <summary>"Download through the browser" in a window, while none is connected: it has to say what to do.</summary>

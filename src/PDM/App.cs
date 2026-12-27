@@ -239,7 +239,8 @@ internal sealed class PdmApp : Application
                 // In the list before the browser hears "ok" (it then cancels its own copy): nothing is lost even if PDM
                 // closes while the window is open. The window replaces them on Download and removes them on Cancel.
                 items = Manager.AddPending(m.Items);
-                window = m.Items.Count == 1 ? new AddDownloadWindow(this, m.Items[0], items) : new AddDownloadWindow(this, m.Items, items);
+                var saved = m.Interactive ? null : Manager.SaveAtOnce();
+                window = m.Items.Count == 1 ? new AddDownloadWindow(this, m.Items[0], items, saved) : new AddDownloadWindow(this, m.Items, items, saved);
                 window.ShowAndActivate();
             }
             else

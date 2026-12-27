@@ -264,7 +264,10 @@ internal sealed class SettingsWindow : PdmWindow
         _quality.SelectedItem = _quality.Items.OfType<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == _s.PreferredVideoQuality) ?? _quality.Items[2];
         foreach (var c in new[] { "mp4", "mkv", "webm" }) _container.Items.Add(new ComboBoxItem { Content = c, Tag = c });
         _container.SelectedItem = _container.Items.OfType<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == _s.PreferredContainer) ?? _container.Items[0];
-        UpdateToolStatus();
+        ShowTools(null, null);
+        // Their versions only when somebody looks at this page: it takes starting them, which a virus scanner can make slow.
+        RoutedEventHandler? shown = null;
+        _toolStatus.Loaded += shown = (_, _) => { _toolStatus.Loaded -= shown; UpdateToolStatus(); };
         var buttons = new StackPanel { Orientation = Orientation.Horizontal };
         _installTools.Click += (_, _) => _ = InstallToolsAsync();
         _installTools.Margin = new Thickness(0);
@@ -280,19 +283,23 @@ internal sealed class SettingsWindow : PdmWindow
 
     private readonly Button _installTools = Ui.Button("");
 
-    private async void UpdateToolStatus()
+    private void ShowTools(string? ytDlp, string? deno)
     {
         var t = _app.Manager.Tools;
         _installTools.Content = Loc.T(t.HasYtDlp && t.HasFfmpeg ? "UpdateTools" : "Install");
-        var ffmpeg = "FFmpeg: " + (t.HasFfmpeg ? Loc.T("Installed") : Loc.T("NotInstalled"));
-        string Deno(string? v) => "Deno: " + (t.HasDeno ? Loc.T("Installed") + (v != null ? $" ({v})" : "") : Loc.T("NotInstalled"));
-        _toolStatus.Text = "yt-dlp: " + (t.HasYtDlp ? Loc.T("Installed") : Loc.T("NotInstalled")) + "\n" + ffmpeg + "\n" + Deno(null);
-        if (t.HasYtDlp)
-        {
-            var v = await t.GetYtDlpVersionAsync();
-            var d = await t.GetDenoVersionAsync();
-            if (v != null) _toolStatus.Text = $"yt-dlp: {Loc.T("Installed")} ({v})\n{ffmpeg}\n{Deno(d)}";
-        }
+        static string Line(string name, bool there, string? version = null) =>
+            name + ": " + (there ? Loc.T("Installed") + (version != null ? $" ({version})" : "") : Loc.T("NotInstalled"));
+        _toolStatus.Text = Line("yt-dlp", t.HasYtDlp, ytDlp) + "\n" + Line("FFmpeg", t.HasFfmpeg) + "\n" + Line("Deno", t.HasDeno, deno);
+    }
+
+    private async void UpdateToolStatus()
+    {
+        ShowTools(null, null);
+        var t = _app.Manager.Tools;
+        if (!t.HasYtDlp) return;
+        var v = await t.GetYtDlpVersionAsync();
+        var d = await t.GetDenoVersionAsync();
+        if (v != null && _toolProgress.Visibility != Visibility.Visible) ShowTools(v, d); // not while they are being installed
     }
 
     private async System.Threading.Tasks.Task InstallToolsAsync()
