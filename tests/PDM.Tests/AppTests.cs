@@ -402,7 +402,7 @@ internal static partial class Program
         var page = await _browser.OpenAsync($"{_srv.BaseLocalhost}/site/index.html");
         await ClickAsync(page, "/file/3000000/again.zip");
         await PressAsync(AskWindow, "Cancel");
-        Eq("", KeptByBrowser(), "the browser's own copy");
+        await NothingKeptAsync();
     }
 
     /// <summary>Removes PDM while it runs.</summary>
@@ -475,7 +475,7 @@ internal static partial class Program
         Note($"through {RelayHub.NameOf(item.BrowserId) ?? item.BrowserId}");
         Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256");
         Eq(saved, Path.GetRelativePath(folder, item.FullPath), "saved as");
-        Eq("", KeptByBrowser(), "the browser's own copy");
+        await NothingKeptAsync();
         await PressAsync(DoneWindow, "Close");
     }
 
@@ -487,7 +487,7 @@ internal static partial class Program
         var item = await DownloadedAsync($"{_srv.BaseLocalhost}/file/5000000/open.zip");
         Assert(!item.ViaBrowser, "PDM's own connection");
         Eq(TestServer.ExpectedSha(5_000_000), Sha(item.FullPath), "sha256");
-        Eq("", KeptByBrowser(), "the browser's own copy");
+        await NothingKeptAsync();
         await PressAsync(DoneWindow, "Close");
     }
 
@@ -498,7 +498,7 @@ internal static partial class Program
         {
             await ClickAsync(page, "/file/3000000/unwanted.zip");
             await PressAsync(AskWindow, "Cancel");
-            Eq("", KeptByBrowser(), "the browser's own copy");
+            await NothingKeptAsync();
         }
         await ClickAsync(page, "/file/3000000/unwanted.zip");
         await KeptAsync("unwanted.zip", 3_000_000);
@@ -530,7 +530,7 @@ internal static partial class Program
         await PressAsync(AskWindow, "Download");
         var item = await DownloadedAsync(url);
         Eq(TestServer.ExpectedSha(3_000_000), Sha(item.FullPath), "sha256");
-        Eq("", KeptByBrowser(), "the browser's own copy");
+        await NothingKeptAsync();
         Eq(1, Store.LoadDownloads().Count(i => i.Url == url), "in PDM's list");
         await PressAsync(DoneWindow, "Close");
 
@@ -809,7 +809,7 @@ internal static partial class Program
         await PressAsync(AskWindow, "Download");
         var item = await DownloadedAsync($"{_srv.BaseLocalhost}/file/4000000/wakes.zip");
         Eq(TestServer.ExpectedSha(4_000_000), Sha(item.FullPath), "sha256");
-        Eq("", KeptByBrowser(), "the browser's own copy");
+        await NothingKeptAsync();
         await PressAsync(DoneWindow, "Close");
     }
 
