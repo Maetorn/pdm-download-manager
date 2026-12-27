@@ -14,6 +14,8 @@ Nothing below is marked PASS unless it was actually run.
 | GitHub Actions `windows-latest`, downloads through the browser, reviewed updater and setup | **PASS** 96, failed 0, skipped 1 (FFmpeg conversion: no FFmpeg on the runner) — commit 5455369 |
 | GitHub Actions `windows-latest` with Edge 159: PDM's extension in the real browser, helper program, pipe and engine behind it | **PASS** 13/13 — commit 5455369 |
 | The same runner: the finished `PDM-Setup.exe`/`PDM.exe` with Edge, windows operated from outside: setup, hand-over, download through the browser, closing, setup again, uninstall; update from the newest release and to it | **PASS** 15/15 — commit 5455369 |
+| GitHub Actions `windows-latest`, after the third external review (v1.2.55) | **PASS** 116, failed 0, skipped 1 (no FFmpeg on the runner); screenshots of all windows: no findings — commit 720b976 |
+| Linux, the same state | **PASS** 105, failed 3 (Windows only, as always), skipped 9; with Chromium 13/13 |
 | GitHub Actions `windows-latest`, after the second external review (v1.2.50) | **PASS** 113, failed 0, skipped 1 (no FFmpeg on the runner); all windows in 5 languages and 2 themes: no findings — commit f2facc2 |
 | Linux, the same state | **PASS** 102, failed 3 (Windows only, as always), skipped 9; with Chromium 13/13 |
 | GitHub Actions `windows-latest`, after the external review of v1.2.40 | **PASS** 111, failed 0, skipped 1 (FFmpeg conversion: no FFmpeg on the runner) — commit f989504 |
