@@ -270,7 +270,8 @@ public sealed class DownloadManager : IDisposable
     public void SaveNow()
     {
         var runs = _running.Values.Where(r => r.Http != null).Select(r => (Run: r, Written: Task.Run(() => r.Http!.Checkpoint(gently: false)))).ToList();
-        Task.WaitAll([.. runs.Select(r => r.Written)], TimeSpan.FromSeconds(3));
+        if (!Task.WaitAll([.. runs.Select(r => r.Written)], TimeSpan.FromSeconds(3)))
+            Log.Info("Busy disk: not waiting for the partial files any longer, the progress saved last counts");
         foreach (var (run, written) in runs)
             if (written.IsCompletedSuccessfully) NoteProgress(run, written.Result);
         SaveAtOnce().GetAwaiter().GetResult(); // the writer never needs this thread

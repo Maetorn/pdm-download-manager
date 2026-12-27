@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Threading;
@@ -49,22 +50,25 @@ internal sealed class AddDownloadWindow : PdmWindow
 
     /// <summary>Single download (URL may be empty).</summary>
     /// <param name="pending">Items already saved for this request (browser hand-over); replaced on Download, removed on Cancel.</param>
-    public AddDownloadWindow(PdmApp app, AddRequest request, IReadOnlyList<DownloadItem>? pending = null) : this(app, request, null, pending) { }
+    /// <param name="saved">Whether they really are on the disk; "Download" waits for it. False: the browser goes on with them, not PDM.</param>
+    public AddDownloadWindow(PdmApp app, AddRequest request, IReadOnlyList<DownloadItem>? pending = null, Task<bool>? saved = null) : this(app, request, null, pending, saved) { }
 
     /// <summary>Batch: several links at once.</summary>
-    public AddDownloadWindow(PdmApp app, List<AddRequest> batch, IReadOnlyList<DownloadItem>? pending = null)
-        : this(app, batch.FirstOrDefault() ?? new AddRequest(), batch, pending) { }
+    public AddDownloadWindow(PdmApp app, List<AddRequest> batch, IReadOnlyList<DownloadItem>? pending = null, Task<bool>? saved = null)
+        : this(app, batch.FirstOrDefault() ?? new AddRequest(), batch, pending, saved) { }
 
     private readonly IReadOnlyList<DownloadItem> _pending;
+    private readonly Task<bool>? _saved;
     private bool _submitted;
     private readonly WindowBrowser _browser;
     private readonly CheckBox? _through;
     /// <summary>The address that was looked up through the browser: it is the one to fetch it, too.</summary>
     private string? _byBrowser;
 
-    private AddDownloadWindow(PdmApp app, AddRequest template, List<AddRequest>? batch, IReadOnlyList<DownloadItem>? pending)
+    private AddDownloadWindow(PdmApp app, AddRequest template, List<AddRequest>? batch, IReadOnlyList<DownloadItem>? pending, Task<bool>? saved)
     {
         _app = app;
+        _saved = saved;
         _pending = pending ?? [];
         _template = template;
         _batch = batch is { Count: > 1 } ? batch : null;
@@ -127,8 +131,8 @@ internal sealed class AddDownloadWindow : PdmWindow
         }
 
         root.Children.Add(Ui.Buttons(
-            Ui.Button(Loc.T("DownloadNow"), (_, _) => Submit(true), isDefault: true),
-            Ui.Button(Loc.T("DownloadLater"), (_, _) => Submit(false)),
+            Ui.Button(Loc.T("DownloadNow"), (_, _) => _ = SubmitAsync(true), isDefault: true),
+            Ui.Button(Loc.T("DownloadLater"), (_, _) => _ = SubmitAsync(false)),
             Ui.Button(Loc.T("Cancel"), (_, _) => Close(), isCancel: true)));
         Content = root;
 
@@ -475,6 +479,20 @@ internal sealed class AddDownloadWindow : PdmWindow
     }
 
     private string SelectedQueue() => _queue.SelectedItem is ComboBoxItem { Tag: string id } ? id : QueueInfo.MainId;
+
+    /// <summary>Not before the browser's download is surely in the list: if that fails the browser goes on with it, and PDM would
+    /// load it a second time. (Usually known long before anyone can click.)</summary>
+    private async Task SubmitAsync(bool startNow)
+    {
+        if (_saved is { } saved)
+        {
+            IsEnabled = false;
+            if (!await saved) return; // the window is being closed: GiveBack
+            IsEnabled = true;
+            if (!IsLoaded) return; // closed by the user meanwhile
+        }
+        Submit(startNow);
+    }
 
     private void Submit(bool startNow)
     {

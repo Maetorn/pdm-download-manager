@@ -232,6 +232,7 @@ internal sealed class PdmApp : Application
         }
         List<DownloadItem> items = [];
         AddDownloadWindow? window = null;
+        Task<bool> saved; // one answer for the browser and for the window
         try
         {
             if (ask)
@@ -239,17 +240,20 @@ internal sealed class PdmApp : Application
                 // In the list before the browser hears "ok" (it then cancels its own copy): nothing is lost even if PDM
                 // closes while the window is open. The window replaces them on Download and removes them on Cancel.
                 items = Manager.AddPending(m.Items);
-                window = m.Items.Count == 1 ? new AddDownloadWindow(this, m.Items[0], items) : new AddDownloadWindow(this, m.Items, items);
+                saved = Manager.SaveAtOnce();
+                var known = m.Interactive ? null : saved; // links the user has sent stay with PDM in any case
+                window = m.Items.Count == 1 ? new AddDownloadWindow(this, m.Items[0], items, known) : new AddDownloadWindow(this, m.Items, items, known);
                 window.ShowAndActivate();
             }
             else
             {
                 m.Items[0].Folder ??= Settings.DownloadFolder;
                 items = [Manager.Add(m.Items[0])];
+                saved = Manager.SaveAtOnce();
                 ShowProgress(items[0]);
             }
             // Links the user has sent to PDM (interactive) are not downloads of the browser: it has nothing to cancel.
-            if (await Manager.SaveAtOnce() || m.Interactive || items.All(i => i.Status == DownloadStatus.Completed)) return true;
+            if (await saved || m.Interactive || items.All(i => i.Status == DownloadStatus.Completed)) return true;
             Tray.Balloon("PDM", Loc.T("ListNotSaved"), System.Windows.Forms.ToolTipIcon.Warning);
         }
         catch (Exception ex)

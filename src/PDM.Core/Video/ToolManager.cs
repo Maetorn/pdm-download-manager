@@ -34,17 +34,21 @@ public sealed class ToolManager
 
     public async Task<string?> GetYtDlpVersionAsync()
     {
-        if (!HasYtDlp) return null;
+        return HasYtDlp && await VersionOutputAsync(YtDlpPath).ConfigureAwait(false) is { } v ? v.Trim() : null;
+    }
+
+    /// <summary>Beside the caller, usually a window: Windows starts a program only after the virus scanner has looked at it.</summary>
+    private static Task<string?> VersionOutputAsync(string program) => Task.Run(async () =>
+    {
         try
         {
-            var psi = new ProcessStartInfo(YtDlpPath) { RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true };
+            var psi = new ProcessStartInfo(program) { RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true };
             psi.ArgumentList.Add("--version");
             using var p = Process.Start(psi)!;
-            var v = await p.StandardOutput.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(20)).ConfigureAwait(false);
-            return v.Trim();
+            return await p.StandardOutput.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(20)).ConfigureAwait(false);
         }
-        catch { return null; }
-    }
+        catch { return (string?)null; }
+    });
 
     /// <summary>Downloads (or updates) yt-dlp.exe. Progress is 0–100.</summary>
     public async Task InstallYtDlpAsync(IProgress<double>? progress, CancellationToken ct)
@@ -118,16 +122,7 @@ public sealed class ToolManager
     /// <summary>"deno 2.9.8 (stable, release, x86_64-pc-windows-msvc)" → "2.9.8".</summary>
     public async Task<string?> GetDenoVersionAsync()
     {
-        if (!HasDeno) return null;
-        try
-        {
-            var psi = new ProcessStartInfo(DenoPath) { RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true };
-            psi.ArgumentList.Add("--version");
-            using var p = Process.Start(psi)!;
-            var v = await p.StandardOutput.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(20)).ConfigureAwait(false);
-            return ParseDenoVersion(v);
-        }
-        catch { return null; }
+        return HasDeno && await VersionOutputAsync(DenoPath).ConfigureAwait(false) is { } v ? ParseDenoVersion(v) : null;
     }
 
     public static string? ParseDenoVersion(string output)

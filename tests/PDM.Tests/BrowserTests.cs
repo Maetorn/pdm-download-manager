@@ -156,6 +156,9 @@ internal static partial class Program
 
     private static string KeptByBrowser() => string.Join(", ", Directory.GetFiles(_keptFolder).Select(Path.GetFileName));
 
+    /// <summary>The browser has dropped its own copy: a moment after PDM has said yes. One that it keeps would stay.</summary>
+    private static async Task NothingKeptAsync() => Assert(await Until(() => KeptByBrowser() == "", 10), "the browser's own copy: " + KeptByBrowser());
+
     /// <summary>The browser has downloaded a file itself.</summary>
     private static async Task KeptAsync(string name, int size)
     {
@@ -198,7 +201,7 @@ internal static partial class Program
         Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256");
         Eq("some name.zip", Path.GetFileName(item.FullPath), "name");
         Note("this browser calls itself " + item.BrowserId![..item.BrowserId!.IndexOf('-')]);
-        Eq("", KeptByBrowser(), "the browser's own copy");
+        await NothingKeptAsync();
     }
 
     private static async Task TestBrowserOnlyWhenNeeded()

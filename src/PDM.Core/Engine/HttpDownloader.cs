@@ -102,7 +102,8 @@ public sealed class EngineOptions
     public int BufferSize { get; set; } = 1024 * 1024;
     /// <summary>Test hook: delay multiplier for retries (1 = normal).</summary>
     public double RetryDelayScale { get; set; } = 1.0;
-    /// <summary>Test hook: runs while <see cref="HttpDownloader.Checkpoint"/> forces the file to the disk (seconds on a busy one).</summary>
+    /// <summary>Test hook: runs while <see cref="HttpDownloader.Checkpoint"/> forces the file to the disk (seconds on a busy one);
+    /// an <see cref="IOException"/> from it is a disk that fails.</summary>
     public Action? WhileFlushing { get; set; }
     /// <summary>
     /// Largest byte range asked for in one request (0 = a whole segment at once). Some servers (YouTube) slow down
@@ -214,7 +215,14 @@ public sealed class HttpDownloader
         }
     }
 
+    /// <summary>How far each segment is; after the disk has failed only what is surely on it.</summary>
     public List<SegmentState> SnapshotSegments()
+    {
+        lock (_lock)
+            return _writeError != null ? _written : Segments();
+    }
+
+    private List<SegmentState> Segments()
     {
         lock (_lock)
             return _segs.Where(s => s.End != UnknownEnd).Select(s => new SegmentState { Start = s.Start, End = s.End, Position = Math.Min(s.Pos, s.End + 1) }).ToList();
@@ -232,20 +240,48 @@ public sealed class HttpDownloader
         lock (_flushing)
         {
             if (_file is not { } file || _discarded || bytes == _flushedBytes) return snap; // nothing new since the last time
-            void Write()
+            void Write() => ForceToDisk(file, snap, _options.WhileFlushing);
+            try
             {
-                try
-                {
-                    _options.WhileFlushing?.Invoke();
-                    NativeFile.Flush(file);
-                }
-                catch { }
+                if (gently) GentleMode.RunInBackground(Write);
+                else Write();
+                _flushedBytes = bytes;
             }
-            if (gently) GentleMode.RunInBackground(Write);
-            else Write();
-            _flushedBytes = bytes;
+            catch (Exception ex)
+            {
+                SetFatal(OutcomeOf(ex)); // going on would only collect more that may not be there later
+                return SnapshotSegments();
+            }
         }
         return snap;
+    }
+
+    /// <summary>What the disk has confirmed last, and why it could not confirm more. Both under <see cref="_lock"/>.</summary>
+    private List<SegmentState> _written = [];
+    private Exception? _writeError;
+
+    /// <summary>
+    /// After an error nothing written since the last success can be relied on, even when the next attempt succeeds: Windows
+    /// may have dropped it. So the first error stays, and <see cref="SnapshotSegments"/> goes back to that success.
+    /// </summary>
+    private void ForceToDisk(SafeFileHandle file, List<SegmentState> has, Action? whileFlushing = null)
+    {
+        lock (_flushing)
+        {
+            if (_writeError != null) throw new IOException(_writeError.Message, _writeError.HResult);
+            try
+            {
+                whileFlushing?.Invoke();
+                NativeFile.Flush(file);
+                lock (_lock) _written = has;
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"The disk did not take the unfinished file: {ex.GetType().Name} 0x{ex.HResult:X8}");
+                lock (_lock) _writeError = ex;
+                throw;
+            }
+        }
     }
 
     /// <summary>
@@ -483,7 +519,7 @@ public sealed class HttpDownloader
         {
             // What a stopped download has must be on the disk before the list says so. (A finished one has been written already;
             // forcing it out a second time only keeps the disk busy.)
-            try { if (_file != null && !_finished && !_discarded) NativeFile.Flush(_file); } catch { }
+            try { if (_file != null && !_finished && !_discarded) ForceToDisk(_file, Segments()); } catch { } // the list then gets less, see there
             lock (_flushing)
             {
                 _file?.Dispose();
@@ -530,7 +566,7 @@ public sealed class HttpDownloader
                 _total = s.Pos;
             }
         }
-        NativeFile.Flush(_file);
+        ForceToDisk(_file, Segments());
         var length = RandomAccess.GetLength(_file);
         if (length != _total)
         {
@@ -550,6 +586,13 @@ public sealed class HttpDownloader
     {
         if (_job.Segments.Count == 0 || string.IsNullOrEmpty(_job.TempPath) || !File.Exists(_job.TempPath)) return false;
         if (!_job.SupportsRanges || _job.TotalBytes <= 0) return false;
+        // Shorter than what it is said to hold (a repair of the drive, another program): made longer again it would have zeros there.
+        var filled = _job.Segments.Where(s => s.Position > s.Start).Select(s => s.Position).DefaultIfEmpty().Max();
+        if (new FileInfo(_job.TempPath).Length is var there && there < filled)
+        {
+            Log.Warn($"The unfinished file is too short ({there} bytes, {filled} expected); restarting from zero.");
+            return false;
+        }
 
         // Validate that the server file is still the same one.
         using (var req = BuildRequest(_requestUrl, 0, 0))
@@ -612,6 +655,7 @@ public sealed class HttpDownloader
                 _file = null;
                 return false;
             }
+            _written = Segments();
         }
         return true;
     }
