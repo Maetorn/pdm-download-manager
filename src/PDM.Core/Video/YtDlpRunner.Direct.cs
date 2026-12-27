@@ -257,8 +257,8 @@ public sealed partial class YtDlpRunner
             {
                 Log.Warn($"Video: direct download of stream {i} failed ({outcome.Error} {outcome.HttpStatus})");
                 if (outcome.Error is not (DownloadErrorKind.ContentChanged or DownloadErrorKind.RangeUnsupported)) SavePart(state, key, job, engine.SnapshotSegments(), done: false);
-                // Out of space or no connection: yt-dlp's downloader would not get further. The parts stay for the next try.
-                return outcome.Error is DownloadErrorKind.DiskFull or DownloadErrorKind.Network or DownloadErrorKind.Browser ? outcome : null;
+                // Out of space, a disk that fails or no connection: yt-dlp's downloader would not get further. The parts stay for the next try.
+                return outcome.Error is DownloadErrorKind.DiskFull or DownloadErrorKind.FileSystem or DownloadErrorKind.Network or DownloadErrorKind.Browser ? outcome : null;
             }
             lock (_directLock)
             {

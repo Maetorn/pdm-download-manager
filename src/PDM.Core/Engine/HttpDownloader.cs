@@ -222,6 +222,12 @@ public sealed class HttpDownloader
             return _writeError != null ? _written : Segments();
     }
 
+    /// <summary>What the disk has confirmed: for when nobody can wait until it has taken the rest.</summary>
+    public List<SegmentState> ConfirmedSegments()
+    {
+        lock (_lock) return _written;
+    }
+
     private List<SegmentState> Segments()
     {
         lock (_lock)
@@ -793,6 +799,7 @@ public sealed class HttpDownloader
                     first = new Seg { Start = 0, End = UnknownEnd, Pos = 0 };
                 }
                 if (!_segs.Contains(first)) _segs.Add(first);
+                _written = Segments(); // nothing yet
             }
             return (resp, first);
         }

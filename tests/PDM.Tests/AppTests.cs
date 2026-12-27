@@ -610,6 +610,19 @@ internal static partial class Program
         await PressAsync($"{links} links", "Download");
     }
 
+    /// <summary>Reads PDM's list only when it has been written anew: while a long one is being read Windows does not let PDM replace it.</summary>
+    private static async Task SavedListAsync(Func<List<DownloadItem>, bool> isRight, string what)
+    {
+        DateTime read = default;
+        Assert(await Until(() =>
+        {
+            var written = File.GetLastWriteTimeUtc(Store.DownloadsPath);
+            if (written == read) return false;
+            read = written;
+            return isRight(Store.LoadDownloads());
+        }, 40), what);
+    }
+
     private static async Task TestAppManyLinks()
     {
         const int records = 10_000, links = 500, size = 40_000;
@@ -637,11 +650,10 @@ internal static partial class Program
         // (Three; the server may still be busy with the end of one when PDM begins the next.)
         Assert(_srv.MaxConcurrent <= 5, $"at the same time on the server: {_srv.MaxConcurrent}");
         for (var i = 0; i < links; i += 50) Eq(TestServer.ExpectedSha(size + i), Sha(Path.Combine(folder, $"part{i}.bin")), "sha256");
-        List<DownloadItem> list = [];
-        Assert(await Until(() => (list = Store.LoadDownloads()).Count(i => i.Status == DownloadStatus.Completed) == records + links, 30), $"in the list: {list.Count}");
+        await SavedListAsync(list => list.Count(i => i.Status == DownloadStatus.Completed) == records + links, "all of them are in the list");
         Eq(0, Directory.GetFiles(folder, "*.pdmdl").Length, "partial files");
         await PressAsync(MainTitle, "Clear Completed", stays: true);
-        Assert(await Until(() => Store.LoadDownloads().Count == 0, 30), "the list is empty");
+        await SavedListAsync(list => list.Count == 0, "the list is empty");
         Note($"\"Clear Completed\" for {records + links:N0}: the window reacted within {watch.Longest():F0} ms");
     }
 

@@ -14,6 +14,8 @@ Nothing below is marked PASS unless it was actually run.
 | GitHub Actions `windows-latest`, downloads through the browser, reviewed updater and setup | **PASS** 96, failed 0, skipped 1 (FFmpeg conversion: no FFmpeg on the runner) — commit 5455369 |
 | GitHub Actions `windows-latest` with Edge 159: PDM's extension in the real browser, helper program, pipe and engine behind it | **PASS** 13/13 — commit 5455369 |
 | The same runner: the finished `PDM-Setup.exe`/`PDM.exe` with Edge, windows operated from outside: setup, hand-over, download through the browser, closing, setup again, uninstall; update from the newest release and to it | **PASS** 15/15 — commit 5455369 |
+| GitHub Actions `windows-latest`, after the third external review (v1.2.55) | **PASS** 116, failed 0, skipped 1 (no FFmpeg on the runner); screenshots of all windows: no findings — commit 720b976 |
+| Linux, the same state | **PASS** 105, failed 3 (Windows only, as always), skipped 9; with Chromium 13/13 |
 | GitHub Actions `windows-latest`, after the second external review (v1.2.50) | **PASS** 113, failed 0, skipped 1 (no FFmpeg on the runner); all windows in 5 languages and 2 themes: no findings — commit f2facc2 |
 | Linux, the same state | **PASS** 102, failed 3 (Windows only, as always), skipped 9; with Chromium 13/13 |
 | GitHub Actions `windows-latest`, after the external review of v1.2.40 | **PASS** 111, failed 0, skipped 1 (FFmpeg conversion: no FFmpeg on the runner) — commit f989504 |
@@ -96,6 +98,9 @@ the user SID. Fixed in `PipeServer.CreateSecurity` (owner = `WindowsIdentity.Own
 | Finding 3: "Download" pressed before PDM knew that the browser's download was in its list on the disk: had that failed, both would have loaded the file. Now the click waits for it | PASS (screenshot job) |
 | Finding 4: "OK" in the countdown before sleep or shutdown did not look whether PDM had just got something to do | PASS (screenshot job) |
 | Settings looked for the versions of the video tools as soon as they were opened, on the window's thread (0.9 s on a user's PC). Now only on the Video page, and beside the window | COMPILED; the time on a user's PC: MANUAL |
+| Third external review (Codex), of v1.2.55, finding 1: PDM waits up to 5 seconds for the disk when it is ended; after that it saved progress the disk had not confirmed (the test fails with v1.2.55). Now only what was confirmed counts | PASS (test) |
+| Finding 2: when the disk failed, a video was tried once more with yt-dlp's own downloader on the same disk (the test fails with v1.2.55) | PASS (test) |
+| Finding 3: the browser goes on by itself when no answer comes within 30–40 s, and PDM could take the download as well after that. Now PDM's yes counts only when the other end of the connection was still there to get it; else PDM drops the download again, and "Download" in its window waits for that | the rule: PASS (test); the window and the helper program with a real wait that long: COMPILED |
 | A running download is removed and PDM ends right after: its unfinished file could stay in the download folder, unknown to PDM (seen once in the Edge job). Now PDM ends when it is gone | PASS (test) |
 | The whole test program several times at once on Linux (15 processes on 4 cores), to find what depends on timing: six suites with the same result as alone | PASS |
 | PDM's own memory while downloading at full speed: at most 108, 114 and 107 MB in three runs of 8 GB (v1.2.40 in two runs: 152 and 164 MB). The list is written piece by piece, and .NET cleans up beside the work instead of stopping it | PASS (Edge job) |

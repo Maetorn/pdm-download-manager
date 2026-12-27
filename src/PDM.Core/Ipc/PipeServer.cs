@@ -129,6 +129,36 @@ public sealed class PipeServer : IDisposable
         }
     }
 
+    /// <summary>
+    /// For a request after which only one side may go on: the browser drops its download when PDM says yes, and keeps it when no
+    /// answer comes in time. So a yes counts only when the other end was still there to get it.
+    /// </summary>
+    /// <param name="answer">Does the work, however long that takes.</param>
+    /// <param name="delivered">Hears whether the answer got there; false: the other side goes on without PDM.</param>
+    public static async Task HandOverAsync(Stream client, Func<Task<byte[]>> answer, Func<bool, Task> delivered, CancellationToken ct)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        // It sends nothing more: this ends when it goes away.
+        var gone = client.ReadAsync(new byte[1], stop.Token).AsTask();
+        try
+        {
+            var bytes = await answer().ConfigureAwait(false);
+            var there = !gone.IsCompleted;
+            if (there)
+            {
+                try { await PipeFraming.WriteAsync(client, bytes, ct).ConfigureAwait(false); }
+                catch (Exception ex) when (ex is IOException or OperationCanceledException) { there = false; }
+            }
+            await delivered(there).ConfigureAwait(false);
+            if (there) await Task.WhenAny(gone, Task.Delay(5000, ct)).ConfigureAwait(false); // it reads the answer, then closes
+        }
+        finally
+        {
+            stop.Cancel();
+            try { await gone.ConfigureAwait(false); } catch (Exception ex) when (ex is IOException or OperationCanceledException) { }
+        }
+    }
+
     /// <summary>May be called more than once.</summary>
     public void Dispose()
     {
