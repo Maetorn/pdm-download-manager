@@ -190,7 +190,7 @@ internal static class UiTour
     {
         foreach (var works in new[] { false, true })
         {
-            var request = new AddRequest { Url = "https://download.example.org/handed-over.zip", StartNow = false };
+            var request = new AddRequest { Url = $"https://download.example.org/{Guid.NewGuid()}/handed-over.zip", StartNow = false };
             var pending = app.Manager.AddPending([request]);
             var saved = new TaskCompletionSource<bool>();
             var window = new AddDownloadWindow(app, request, pending, saved.Task);
