@@ -90,10 +90,13 @@ internal static partial class Program
 
     private static async Task<byte[]> ForwardAsync(string pipeName, byte[] payload, string type, string source)
     {
+        // The extension waits 40 seconds in all, then the browser goes on by itself: an answer after that would reach nobody, and
+        // PDM must notice (the pipe is closed) instead of downloading the file as well.
+        var end = DateTime.UtcNow.AddSeconds(35);
         // The app may bring its window to the front (the browser, our parent, has the foreground right): only PDM,
         // identified by the process at the other end of the pipe, gets that right.
         var wantsForeground = type is "download" or "video" or "show";
-        var reply = await TrySendAsync(pipeName, payload, TimeSpan.FromMilliseconds(800), wantsForeground).ConfigureAwait(false);
+        var reply = await TrySendAsync(pipeName, payload, TimeSpan.FromMilliseconds(800), wantsForeground, end).ConfigureAwait(false);
         if (reply != null) return reply;
 
         // App not running: start it for actions that need it, then retry for a while.
@@ -108,7 +111,7 @@ internal static partial class Program
         while (DateTime.UtcNow < until)
         {
             await Task.Delay(300).ConfigureAwait(false);
-            reply = await TrySendAsync(pipeName, payload, TimeSpan.FromMilliseconds(500), wantsForeground).ConfigureAwait(false);
+            reply = await TrySendAsync(pipeName, payload, TimeSpan.FromMilliseconds(500), wantsForeground, end).ConfigureAwait(false);
             if (reply != null) return reply;
         }
         return Error("not-running");
@@ -144,7 +147,7 @@ internal static partial class Program
         }
     }
 
-    private static async Task<byte[]?> TrySendAsync(string pipeName, byte[] payload, TimeSpan connectTimeout, bool allowForeground)
+    private static async Task<byte[]?> TrySendAsync(string pipeName, byte[] payload, TimeSpan connectTimeout, bool allowForeground, DateTime end)
     {
         try
         {
@@ -152,7 +155,7 @@ internal static partial class Program
             await client.ConnectAsync((int)connectTimeout.TotalMilliseconds).ConfigureAwait(false);
             if (allowForeground && GetNamedPipeServerProcessId(client.SafePipeHandle, out var pdm)) AllowSetForegroundWindow((int)pdm);
             await WriteFrameAsync(client, payload).ConfigureAwait(false);
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(Math.Clamp((end - DateTime.UtcNow).TotalSeconds, 1, 30)));
             return await ReadFrameAsync(client, cts.Token).ConfigureAwait(false);
         }
         catch (TimeoutException) { return null; }

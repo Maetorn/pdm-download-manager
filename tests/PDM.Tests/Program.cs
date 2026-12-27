@@ -128,6 +128,9 @@ internal static partial class Program
         await RunAsync("List: from before 1.2.41 → a half-finished download goes on, another of the same name does not take its file", TestOldList);
         await RunAsync("List: Windows shuts down while a half-finished download is connecting → its progress is saved", TestSaveWhileConnecting);
         await RunAsync("List: Windows shuts down while the disk is busy → PDM is not in its way, the saved progress is what is on the disk", TestSaveOnBusyDisk);
+        await RunAsync("List: PDM is ended while the disk is busy → it does not wait for ever, only progress that is on the disk is saved", TestExitOnBusyDisk);
+        await RunAsync("Browser hand-over: it did not wait for the answer → PDM leaves the download to it", TestHandOverTooLate);
+        await RunAsync("Video: the disk fails → no second try with yt-dlp's own downloader", TestVideoDiskFails);
         await RunAsync("List: a running download is removed and PDM ends at once, on a busy disk → nothing is left in the folder", TestRemoveThenExit);
         await RunAsync("List: a big file is called finished on the disk at once, also after a slow save", TestBigFileSavedAtOnce);
         await RunAsync("Queues: a queue with 1-at-a-time runs its downloads one after another, then reports finished", TestQueueOneAtATime);
@@ -1127,6 +1130,56 @@ internal static partial class Program
         var (o, p, _) = await Download(job.Url.AbsoluteUri, 4, job);
         Assert(o.Completed, "completed: " + o);
         Eq(TestServer.ExpectedSha(size, 2), Sha(p), "new content, not a mix");
+    }
+
+    private static async Task TestHandOverTooLate()
+    {
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        foreach (var waits in new[] { true, false })
+        {
+            // Stands for the pipe: closing one end is noticed at the other in the same way.
+            using var client = new System.Net.Sockets.TcpClient();
+            var accept = listener.AcceptTcpClientAsync();
+            await client.ConnectAsync((System.Net.IPEndPoint)listener.LocalEndpoint);
+            using var server = await accept;
+            var saved = new TaskCompletionSource<byte[]>();
+            bool? delivered = null;
+            var handOver = PipeServer.HandOverAsync(server.GetStream(), () => saved.Task, d => { delivered = d; return Task.CompletedTask; }, CancellationToken.None);
+            var clock = Stopwatch.StartNew();
+            if (!waits) client.Close();
+            await Task.Delay(300);
+            Eq(null, delivered, "nothing is decided before the list is saved");
+            saved.SetResult(BridgeProtocol.Ok(1));
+            if (waits)
+            {
+                using var answer = JsonDocument.Parse((await PipeFraming.ReadAsync(client.GetStream(), CancellationToken.None))!);
+                Assert(answer.RootElement.GetProperty("ok").GetBoolean(), "ok");
+                client.Close();
+            }
+            await handOver.WaitAsync(TimeSpan.FromSeconds(10));
+            Eq((bool?)waits, delivered, "delivered");
+            Assert(clock.Elapsed.TotalSeconds < 4, "ends when the other side has gone");
+        }
+    }
+
+    private static async Task TestVideoDiskFails()
+    {
+        var dir = FakeYtDlp.Install(Path.Combine(_work, "fake-disk"));
+        var (url, options, job) = ($"{_srv.Base}/file/3000000/film.mp4", new VideoOptions { Format = YtDlpRunner.FormatFor(720) }, Guid.NewGuid());
+        // A folder where the file has to go: it can be neither deleted nor opened.
+        var temp = YtDlpRunner.JobTempDir(url, options, job);
+        var part = Directory.CreateDirectory(Path.Combine(temp, "part0.mp4"));
+        File.WriteAllText(Path.Combine(part.FullName, "x"), "");
+        try
+        {
+            var folder = Directory.CreateDirectory(Path.Combine(_work, "video-disk")).FullName;
+            var runner = new YtDlpRunner(new ToolManager(dir), url, folder, options, null) { JobId = job, Engine = new EngineOptions { Connections = 2 } };
+            var outcome = await runner.RunAsync(CancellationToken.None);
+            Eq(DownloadErrorKind.FileSystem, outcome.Error, "error: " + outcome);
+            Eq("N J", string.Join(",", FakeYtDlp.Calls(dir)), "yt-dlp only said what there is");
+        }
+        finally { Directory.Delete(temp, recursive: true); }
     }
 
     private static async Task TestShortened()

@@ -167,7 +167,11 @@ internal sealed class PdmApp : Application
             // The extension cancels the browser's own download when PDM says ok, so ok is only sent once PDM really
             // has it (in the list on the disk). Anything else answers an error and the browser keeps it.
             case DownloadMessage d:
-                return await OnUiAsync(() => HandleDownloadsAsync(d), d.Items.Count, d.Items[0].BrowserId);
+                Action<bool>? settle = null;
+                await PipeServer.HandOverAsync(connection,
+                    () => OnUiAsync(async () => (settle = await HandleDownloadsAsync(d)) != null, d.Items.Count, d.Items[0].BrowserId),
+                    async delivered => { if (settle != null) await Dispatcher.InvokeAsync(() => settle(delivered)); }, ct);
+                return null;
             case VideoMessage v:
                 return await OnUiAsync(() =>
                 {
@@ -221,18 +225,25 @@ internal sealed class PdmApp : Application
     private bool LinkDeclined(string url) =>
         _cancelled.TryGetValue(LinkKey(url), out var c) && c.Cancels >= CancelsBeforeDeclining && DateTime.UtcNow - c.At < CancelMemory;
 
-    /// <summary>True when PDM has the download(s): in the list on the disk (and shown in its add window when asked).</summary>
-    private async Task<bool> HandleDownloadsAsync(DownloadMessage m)
+    /// <summary>When PDM has the download(s), in the list on the disk (and shown in its add window when asked): what is to be called
+    /// when it is known whether the browser has heard that. Null: PDM does not take them.</summary>
+    private async Task<Action<bool>?> HandleDownloadsAsync(DownloadMessage m)
     {
         var ask = m.Interactive || m.Items.Count > 1 || Settings.ShowDialogForBrowserDownloads;
         if (ask && !m.Interactive && LinkDeclined(m.Items[0].Url)) // "Download with PDM" always opens the window
         {
             Log.Info("Browser download left to the browser: cancelled twice in PDM");
-            return false; // not taken: the extension keeps the download in the browser
+            return null; // not taken: the extension keeps the download in the browser
         }
         List<DownloadItem> items = [];
         AddDownloadWindow? window = null;
-        Task<bool> saved; // one answer for the browser and for the window
+        var ours = new TaskCompletionSource<bool>(); // what the window waits for before it downloads anything
+        void LeaveToBrowser()
+        {
+            ours.TrySetResult(false);
+            window?.GiveBack();
+            Manager.Remove(items, deleteFiles: false);
+        }
         try
         {
             if (ask)
@@ -240,8 +251,7 @@ internal sealed class PdmApp : Application
                 // In the list before the browser hears "ok" (it then cancels its own copy): nothing is lost even if PDM
                 // closes while the window is open. The window replaces them on Download and removes them on Cancel.
                 items = Manager.AddPending(m.Items);
-                saved = Manager.SaveAtOnce();
-                var known = m.Interactive ? null : saved; // links the user has sent stay with PDM in any case
+                var known = m.Interactive ? null : ours.Task; // links the user has sent stay with PDM in any case
                 window = m.Items.Count == 1 ? new AddDownloadWindow(this, m.Items[0], items, known) : new AddDownloadWindow(this, m.Items, items, known);
                 window.ShowAndActivate();
             }
@@ -249,21 +259,23 @@ internal sealed class PdmApp : Application
             {
                 m.Items[0].Folder ??= Settings.DownloadFolder;
                 items = [Manager.Add(m.Items[0])];
-                saved = Manager.SaveAtOnce();
                 ShowProgress(items[0]);
             }
             // Links the user has sent to PDM (interactive) are not downloads of the browser: it has nothing to cancel.
-            if (await saved || m.Interactive || items.All(i => i.Status == DownloadStatus.Completed)) return true;
+            if (await Manager.SaveAtOnce() || m.Interactive || items.All(i => i.Status == DownloadStatus.Completed)) return delivered =>
+            {
+                if (delivered || m.Interactive || items.All(i => i.Status == DownloadStatus.Completed)) { ours.TrySetResult(true); return; }
+                Log.Info("The browser did not wait for PDM's answer and downloads the file itself");
+                LeaveToBrowser();
+            };
             Tray.Balloon("PDM", Loc.T("ListNotSaved"), System.Windows.Forms.ToolTipIcon.Warning);
         }
         catch (Exception ex)
         {
             Log.Error("Could not add browser download", ex);
         }
-        // The browser goes on with them, so PDM does not.
-        window?.GiveBack();
-        Manager.Remove(items, deleteFiles: false);
-        return false;
+        LeaveToBrowser(); // it goes on with them, so PDM does not
+        return null;
     }
 
     public void HandleArgs(string[] args, bool fromStart)

@@ -270,6 +270,33 @@ internal static partial class Program
         Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256");
     }
 
+    private static async Task TestExitOnBusyDisk()
+    {
+        const long size = 24L * 1024 * 1024;
+        static long Progress(DownloadItem item) => item.Segments.Sum(s => s.Position - s.Start);
+        foreach (var savedBefore in new[] { true, false })
+        {
+            using var written = new ManualResetEventSlim(savedBefore);
+            using var list = new TestList("exit-busy-" + savedBefore, whileFlushing: () => written.Wait(30_000));
+            var item = list.Add($"{_srv.Base}/file/{size}?mode=slow");
+            Assert(await Until(() => item.DownloadedBytes > size / 8, 20), "it runs");
+            if (savedBefore) list.Do(m => m.SaveNow());
+            var before = Progress(item);
+            Eq(savedBefore, before > 0, "saved before");
+            written.Reset();
+            Assert(await Until(() => item.DownloadedBytes > before + size / 8, 20), "goes on");
+            list.Do(m => m.SaveNow()); // the disk is busy with this
+            var clock = Stopwatch.StartNew();
+            await list.Do(m => m.ShutdownAsync());
+            Assert(clock.Elapsed.TotalSeconds < 10, $"PDM ended after {clock.Elapsed.TotalSeconds:F1} s");
+            var noted = Store.LoadDownloads().Single(i => i.Id == item.Id);
+            Eq(before, Progress(noted), "the progress that is surely on the disk");
+            Eq(before, noted.DownloadedBytes, "what the list shows");
+            Eq(DownloadStatus.Queued, noted.Status, "goes on next time");
+            written.Set();
+        }
+    }
+
     /// <summary>The user removes a running download and ends PDM at once, while the disk is busy with its file.</summary>
     private static async Task TestRemoveThenExit()
     {

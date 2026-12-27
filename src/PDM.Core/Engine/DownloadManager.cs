@@ -1258,7 +1258,10 @@ public sealed class DownloadManager : IDisposable
         try { await Task.WhenAll(runs.Select(r => r.Task ?? Task.CompletedTask).Concat(_leaving)).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(true); } catch { }
         foreach (var r in runs)
         {
-            if (r.Http != null) NoteProgress(r, r.Http.SnapshotSegments(), stopped: true);
+            // Stopped: all it has is on the disk. A disk too busy for that: only what it has confirmed counts.
+            var stopped = r.Task?.IsCompleted != false;
+            if (!stopped) Log.Info("Busy disk: not waiting for a partial file any longer, the progress it confirmed last counts");
+            if (r.Http != null) NoteProgress(r, stopped ? r.Http.SnapshotSegments() : r.Http.ConfirmedSegments(), stopped: true);
             if (r.Item.IsActive) r.Item.Status = DownloadStatus.Queued;
         }
         await SaveAtOnce().ConfigureAwait(true);
