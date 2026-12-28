@@ -16,12 +16,12 @@ internal static partial class Program
         public DownloadManager Manager { get; }
         public string Folder => Manager.Settings.DownloadFolder;
 
-        public TestList(string folder, int atOnce = 3, int connections = 4, Action? whileFlushing = null)
+        public TestList(string folder, int atOnce = 3, int connections = 4, Action? whileFlushing = null, Action? beforeWriting = null)
         {
             var settings = new AppSettings { DownloadFolder = Path.Combine(_work, folder), MaxConcurrentDownloads = atOnce, ProxyMode = ProxyMode.None, AutoRetry = false };
             settings.Normalize();
             settings.UseCategoryFolders = false; // everything in one folder
-            Manager = new DownloadManager(settings, _context) { EngineOptionsOverride = () => new EngineOptions { Connections = connections, RetryDelayScale = 0.05, WhileFlushing = whileFlushing } };
+            Manager = new DownloadManager(settings, _context) { EngineOptionsOverride = () => new EngineOptions { Connections = connections, RetryDelayScale = 0.05, WhileFlushing = whileFlushing, BeforeWriting = beforeWriting } };
         }
 
         public T Do<T>(Func<DownloadManager, T> act) => _context.Do(() => act(Manager));
@@ -268,6 +268,94 @@ internal static partial class Program
         written.Set();
         await list.Reaches(item, DownloadStatus.Completed);
         Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256");
+    }
+
+    private static async Task TestWritingFails()
+    {
+        const long size = 24L * 1024 * 1024;
+        var fails = false;
+        using var list = new TestList("writing-fails", beforeWriting: () => { if (Volatile.Read(ref fails)) throw new IOException("the disk is gone"); });
+        list.Do(m => m.Settings.AutoRetry = true);
+        var item = list.Add($"{_srv.Base}/file/{size}?mode=slow");
+        Assert(await Until(() => item.DownloadedBytes > size / 8, 20), "it runs");
+        _srv.ResetCounters();
+        Volatile.Write(ref fails, true);
+        Assert(await Until(() => item.Status == DownloadStatus.Error, 20), "it stops: " + item.Status);
+        Eq("fs", item.Error, "error");
+        Eq(null, item.RetryAt, "no automatic retry");
+        Eq(0, _srv.Ranges.Count(), "asked the server again");
+        Assert(item.DownloadedBytes > size / 8, "what was there before stays");
+
+        Volatile.Write(ref fails, false);
+        var had = item.Segments;
+        list.Do(m => m.Resume(item));
+        await list.Reaches(item, DownloadStatus.Completed);
+        WentOn(had);
+        Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256");
+    }
+
+    /// <summary>Every portion costs a read from the network, so thousands of tiny ones keep the PC busy at any speed.</summary>
+    private static async Task TestLimiterPortions()
+    {
+        foreach (var (connections, rate) in new[] { (24, 50_000_000L), (8, 1_000_000L) })
+        {
+            var limiter = new SpeedLimiter { BytesPerSecond = rate };
+            using var me = Process.GetCurrentProcess();
+            var (cpu, clock) = (me.TotalProcessorTime, Stopwatch.StartNew());
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            long bytes = 0, portions = 0;
+            await Task.WhenAll(Enumerable.Range(0, connections).Select(_ => Task.Run(async () =>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        Interlocked.Add(ref bytes, await limiter.AcquireAsync(1_000_000, stop.Token));
+                        Interlocked.Increment(ref portions);
+                    }
+                }
+                catch (OperationCanceledException) { }
+            })));
+            var seconds = clock.Elapsed.TotalSeconds;
+            Note($"{connections} connections, {rate / 1e6:F0} MB/s: {bytes / seconds / 1e6:F2} MB/s in {portions / seconds:F0} portions a second of {bytes / (double)portions:F0} bytes, {(me.TotalProcessorTime - cpu) / clock.Elapsed:P0} of a core");
+            Assert(bytes / seconds > rate * 0.9 && bytes / seconds < rate * 1.15, "the limit is reached and kept");
+            Assert(portions / seconds < 5000 && bytes / portions >= 1000, "crumbs");
+        }
+    }
+
+    /// <summary>Not part of the suite: "--soak=30" downloads for 30 minutes at 50 MB/s ("--soak=30@1000": at 1 MB/s, 0: no limit) and says every minute how the process is doing.</summary>
+    private static async Task TestSoak(int minutes, int limitKBps)
+    {
+        const long size = 3_000_000_000;
+        using var list = new TestList("soak", connections: 8);
+        list.Do(m => { m.Settings.SpeedLimitKBps = limitKBps; m.ApplySettings(m.Settings); });
+        var (clock, begun, done, first) = (Stopwatch.StartNew(), 0, 0, (Memory: 0L, Threads: 0, Handles: 0));
+        using var me = Process.GetCurrentProcess();
+        for (var minute = 1; minute <= minutes; minute++)
+        {
+            list.ResetLoad();
+            var (cpu, long0) = (me.TotalProcessorTime, clock.Elapsed);
+            while (clock.Elapsed < TimeSpan.FromMinutes(minute))
+            {
+                foreach (var item in list.Do(m => m.Items.ToList()))
+                {
+                    Assert(item.Status != DownloadStatus.Error, item.FileName + ": " + item.Error);
+                    if (item.Status != DownloadStatus.Completed) continue;
+                    Eq(size, new FileInfo(item.FullPath).Length, "length");
+                    if (done++ % 5 == 0) Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256");
+                    File.Delete(item.FullPath);
+                    list.Do(m => m.Remove(item, deleteFile: false));
+                }
+                while (list.Do(m => m.Items.Count) < 3) list.Add($"{_srv.Base}/file/{size}/soak{begun++}.bin");
+                await Task.Delay(500);
+            }
+            me.Refresh();
+            var now = (Memory: me.PrivateMemorySize64 / 1_000_000, Threads: me.Threads.Count, Handles: OperatingSystem.IsWindows() ? me.HandleCount : Directory.GetFiles("/proc/self/fd").Length);
+            if (minute == Math.Min(3, minutes)) first = now;
+            Console.WriteLine($"{minute} min: {done} files done, resident {me.WorkingSet64 / 1_000_000} MB, managed {GC.GetTotalMemory(false) / 1_000_000} MB, {now.Threads} threads, {now.Handles} handles, " +
+                              $"CPU {(me.TotalProcessorTime - cpu) / (clock.Elapsed - long0) / Environment.ProcessorCount:P0} with the server, list's thread at most {list.Load().Longest.TotalMilliseconds:F0} ms at a time");
+            Assert(minute <= 3 || now.Memory < first.Memory + 150 && now.Threads < first.Threads + 40 && now.Handles < first.Handles + 60, $"grows: {first} → {now}");
+        }
     }
 
     private static async Task TestExitOnBusyDisk()

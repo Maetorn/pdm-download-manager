@@ -549,6 +549,10 @@ internal static partial class Program
         }
         using (var pdm = AppProcesses().Single())
             Assert(await Until(() => { pdm.Refresh(); return pdm.MainWindowHandle == default; }, 10), "a window of PDM is still open: " + pdm.MainWindowTitle);
+        await ClickAsync(page, "/file/2000000/straight.zip"); // now it can be written: begins without a question
+        Eq(TestServer.ExpectedSha(2_000_000), Sha((await DownloadedAsync($"{_srv.BaseLocalhost}/file/2000000/straight.zip")).FullPath), "sha256");
+        await NothingKeptAsync();
+        await PressAsync(DoneWindow, "Close");
         await StopAppAsync();
         Eq(0, Store.LoadDownloads().Count(i => i.Url.Contains("asked")), "in PDM's list");
         Eq(0, Directory.GetFiles(settings.DownloadFolder, "not asked*", SearchOption.AllDirectories).Length, "left in PDM's folder");
