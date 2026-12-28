@@ -294,12 +294,41 @@ internal static partial class Program
         Eq(TestServer.ExpectedSha(size), Sha(item.FullPath), "sha256");
     }
 
-    /// <summary>Not part of the suite: "--soak=30" downloads for 30 minutes at 50 MB/s and says every minute how the process is doing.</summary>
-    private static async Task TestSoak(int minutes)
+    /// <summary>Every portion costs a read from the network, so thousands of tiny ones keep the PC busy at any speed.</summary>
+    private static async Task TestLimiterPortions()
+    {
+        foreach (var (connections, rate) in new[] { (24, 50_000_000L), (8, 1_000_000L) })
+        {
+            var limiter = new SpeedLimiter { BytesPerSecond = rate };
+            using var me = Process.GetCurrentProcess();
+            var (cpu, clock) = (me.TotalProcessorTime, Stopwatch.StartNew());
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            long bytes = 0, portions = 0;
+            await Task.WhenAll(Enumerable.Range(0, connections).Select(_ => Task.Run(async () =>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        Interlocked.Add(ref bytes, await limiter.AcquireAsync(1_000_000, stop.Token));
+                        Interlocked.Increment(ref portions);
+                    }
+                }
+                catch (OperationCanceledException) { }
+            })));
+            var seconds = clock.Elapsed.TotalSeconds;
+            Note($"{connections} connections, {rate / 1e6:F0} MB/s: {bytes / seconds / 1e6:F2} MB/s in {portions / seconds:F0} portions a second of {bytes / (double)portions:F0} bytes, {(me.TotalProcessorTime - cpu) / clock.Elapsed:P0} of a core");
+            Assert(bytes / seconds > rate * 0.9 && bytes / seconds < rate * 1.15, "the limit is reached and kept");
+            Assert(portions / seconds < 5000 && bytes / portions >= 1000, "crumbs");
+        }
+    }
+
+    /// <summary>Not part of the suite: "--soak=30" downloads for 30 minutes at 50 MB/s ("--soak=30@1000": at 1 MB/s, 0: no limit) and says every minute how the process is doing.</summary>
+    private static async Task TestSoak(int minutes, int limitKBps)
     {
         const long size = 3_000_000_000;
         using var list = new TestList("soak", connections: 8);
-        list.Do(m => { m.Settings.SpeedLimitKBps = 50_000; m.ApplySettings(m.Settings); });
+        list.Do(m => { m.Settings.SpeedLimitKBps = limitKBps; m.ApplySettings(m.Settings); });
         var (clock, begun, done, first) = (Stopwatch.StartNew(), 0, 0, (Memory: 0L, Threads: 0, Handles: 0));
         using var me = Process.GetCurrentProcess();
         for (var minute = 1; minute <= minutes; minute++)

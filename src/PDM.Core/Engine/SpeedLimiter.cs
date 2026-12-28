@@ -40,7 +40,7 @@ public sealed class SpeedLimiter
         }
     }
 
-    /// <summary>Waits until at least one byte may be read and returns how many (≤ desired).</summary>
+    /// <summary>Waits until a useful portion may be read and returns how many bytes (≤ desired).</summary>
     public async ValueTask<int> AcquireAsync(int desired, CancellationToken ct)
     {
         while (true)
@@ -56,13 +56,15 @@ public sealed class SpeedLimiter
                 _last = now;
                 var burst = Math.Max(16 * 1024, rate / 4.0);
                 _tokens = Math.Min(_tokens + elapsed * rate, burst);
-                if (_tokens >= 1)
+                // Not every byte as soon as it may be read: each portion costs a read from the network, and with many connections
+                // at the limit that kept whole processor cores busy.
+                var chunk = Math.Min(desired, Math.Max(1024, rate / 20.0));
+                if (_tokens >= chunk)
                 {
                     var grant = (int)Math.Min(desired, _tokens);
                     _tokens -= grant;
                     return grant;
                 }
-                var chunk = Math.Min(desired, Math.Max(1024, rate / 20.0));
                 waitSeconds = (chunk - _tokens) / rate;
             }
             await Task.Delay(TimeSpan.FromSeconds(Math.Clamp(waitSeconds, 0.005, 1.0)), ct).ConfigureAwait(false);

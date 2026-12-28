@@ -53,7 +53,11 @@ internal static partial class Program
         }
         if (args.FirstOrDefault(a => a.StartsWith("--soak=", StringComparison.Ordinal)) is { } soak)
         {
-            await RunAsync("Three downloads at a time for a long while → no growing memory, threads or handles", () => TestSoak(int.Parse(soak["--soak=".Length..])));
+            await RunAsync("Three downloads at a time for a long while → no growing memory, threads or handles", () =>
+            {
+                var numbers = soak["--soak=".Length..].Split('@').Select(int.Parse).ToArray();
+                return TestSoak(numbers[0], numbers.Length > 1 ? numbers[1] : 50_000);
+            });
             return Finish(sw);
         }
         // ---- unit ----
@@ -136,6 +140,7 @@ internal static partial class Program
         await RunAsync("List: PDM is ended while the disk is busy → it does not wait for ever, only progress that is on the disk is saved", TestExitOnBusyDisk);
         await RunAsync("Browser hand-over: it did not wait for the answer → PDM leaves the download to it", TestHandOverTooLate);
         await RunAsync("List: writing into the file fails → a disk error, not a network error: stops at once, goes on later, SHA-256", TestWritingFails);
+        await RunAsync("Speed limit: 24 connections at 50 MB/s and 8 at 1 MB/s get it in useful portions, not in crumbs, and all of it", TestLimiterPortions);
         await RunAsync("Video: the disk fails → no second try with yt-dlp's own downloader", TestVideoDiskFails);
         await RunAsync("List: a running download is removed and PDM ends at once, on a busy disk → nothing is left in the folder", TestRemoveThenExit);
         await RunAsync("List: a big file is called finished on the disk at once, also after a slow save", TestBigFileSavedAtOnce);
