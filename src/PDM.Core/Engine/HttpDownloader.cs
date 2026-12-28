@@ -105,6 +105,8 @@ public sealed class EngineOptions
     /// <summary>Test hook: runs while <see cref="HttpDownloader.Checkpoint"/> forces the file to the disk (seconds on a busy one);
     /// an <see cref="IOException"/> from it is a disk that fails.</summary>
     public Action? WhileFlushing { get; set; }
+    /// <summary>Test hook: runs before data is written into the file; an <see cref="IOException"/> from it is a disk that fails.</summary>
+    public Action? BeforeWriting { get; set; }
     /// <summary>
     /// Largest byte range asked for in one request (0 = a whole segment at once). Some servers (YouTube) slow down
     /// big ranges, so each connection then walks its segment in pieces of this size, back to back.
@@ -1058,7 +1060,18 @@ public sealed class HttpDownloader
 
     private async Task WriteAsync(Seg seg, byte[] buffer, long pos, int count, CancellationToken ct)
     {
-        await RandomAccess.WriteAsync(_file!, buffer.AsMemory(0, count), pos, ct).ConfigureAwait(false);
+        try
+        {
+            _options.BeforeWriting?.Invoke();
+            await RandomAccess.WriteAsync(_file!, buffer.AsMemory(0, count), pos, ct).ConfigureAwait(false);
+        }
+        // Not to be taken for a connection that broke off: asking the server again does not help. (A full disk has its own message;
+        // a program that has locked the file for a moment is worth another try.)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && !NativeFile.IsDiskFull(ex) && NativeFile.Patience(ex) < TimeSpan.FromSeconds(60))
+        {
+            Log.Warn($"Writing into the unfinished file failed: {ex.GetType().Name} 0x{ex.HResult:X8}");
+            throw new FatalException(DownloadOutcome.Fail(DownloadErrorKind.FileSystem, 0, ex.Message));
+        }
         lock (_lock)
         {
             // End may have shrunk while we read (segment was split): never count past it.

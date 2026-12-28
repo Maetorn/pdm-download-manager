@@ -258,13 +258,22 @@ internal sealed class PdmApp : Application
             else
             {
                 m.Items[0].Folder ??= Settings.DownloadFolder;
-                items = [Manager.Add(m.Items[0])];
-                ShowProgress(items[0]);
+                items = Manager.AddPending(m.Items); // begins when the browser has heard that PDM has it: until then it may go on itself
             }
             // Links the user has sent to PDM (interactive) are not downloads of the browser: it has nothing to cancel.
             if (await Manager.SaveAtOnce() || m.Interactive || items.All(i => i.Status == DownloadStatus.Completed)) return delivered =>
             {
-                if (delivered || m.Interactive || items.All(i => i.Status == DownloadStatus.Completed)) { ours.TrySetResult(true); return; }
+                if (delivered || m.Interactive || items.All(i => i.Status == DownloadStatus.Completed))
+                {
+                    ours.TrySetResult(true);
+                    if (!ask && items[0].Status == DownloadStatus.Paused && Manager.Items.Contains(items[0]))
+                    {
+                        Manager.StartNow(items[0]);
+                        Manager.Save();
+                        ShowProgress(items[0]);
+                    }
+                    return;
+                }
                 Log.Info("The browser did not wait for PDM's answer and downloads the file itself");
                 LeaveToBrowser();
             };
