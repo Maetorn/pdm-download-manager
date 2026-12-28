@@ -223,7 +223,8 @@ async function handOver(downloadId, entry) {
     if (client) relay.answered(resp).catch(() => {});
     reloadIfUpdated(resp);
     if (!resp || resp.ok !== true) return false;
-    const taken = await stopDownload(downloadId);
+    const taken = await Promise.race([stopDownload(downloadId), new Promise((r) => { setTimeout(() => r(null), 10000); })]);
+    if (taken === null) return false; // the browser does not answer: PDM is not told anything and leaves the download paused
     if (resp.confirm === true) await ask({ type: 'handedOver', id, taken }, 10000); // an older PDM does not ask for it
     return taken;
   } finally {

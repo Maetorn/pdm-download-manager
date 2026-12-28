@@ -192,7 +192,7 @@ internal static class UiTour
         {
             var request = new AddRequest { Url = $"https://download.example.org/{Guid.NewGuid()}/handed-over.zip", StartNow = false };
             var pending = app.Manager.AddPending([request]);
-            var saved = new TaskCompletionSource<bool>();
+            var saved = new TaskCompletionSource<bool?>();
             var window = new AddDownloadWindow(app, request, pending, saved.Task);
             window.Show();
             await Idle();

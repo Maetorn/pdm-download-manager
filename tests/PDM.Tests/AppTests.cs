@@ -586,6 +586,7 @@ internal static partial class Program
             await ClickAsync(page, "/file/3000000/silent.zip");
             await PressAsync(AskWindow, "Download");
             Assert(await Until(() => FindWindowW(null, AskWindow) == default, 30), "PDM's window has closed");
+            await KeptAsync("silent.zip", 3_000_000); // the browser went on with it in the end: PDM must not have
         });
         await Task.Delay(1000);
         await StopAppAsync();

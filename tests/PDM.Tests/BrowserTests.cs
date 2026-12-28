@@ -240,7 +240,7 @@ internal static partial class Program
     // The browser's download goes on although the extension has cancelled it, as when it has just finished.
     private const string CannotStop = "globalThis.realCancel = chrome.downloads.cancel; chrome.downloads.cancel = async () => {}; 1";
     private const string CanStop = "chrome.downloads.cancel = globalThis.realCancel; 1";
-    // The extension gets PDM's yes and is never heard of again.
+    // The extension gets PDM's yes, but the browser does not answer it: PDM hears nothing more.
     private const string FallsSilent = "globalThis.realStop = stopDownload; stopDownload = () => new Promise(() => {}); 1";
     private const string Speaks = "stopDownload = globalThis.realStop; 1";
 
@@ -269,7 +269,11 @@ internal static partial class Program
         });
         Assert(!_pdm.Ui(() => _pdm.Manager.Items.Any(i => i.Url.Contains("kept"))), "PDM has it, too");
 
-        await WithExtensionAsync(FallsSilent, Speaks, async () => Eq(null, await HandOverAsync("silent.zip"), "nobody knows"));
+        await WithExtensionAsync(FallsSilent, Speaks, async () =>
+        {
+            Eq(null, await HandOverAsync("silent.zip"), "nobody knows");
+            await KeptAsync("silent.zip", 3_000_000); // the browser went on with it in the end: PDM must not have
+        });
         var silent = await _pdm.ItemAsync(Url("silent.zip"));
         await Task.Delay(500);
         Eq(DownloadStatus.Paused, silent.Status, "stays in the list, not running");
