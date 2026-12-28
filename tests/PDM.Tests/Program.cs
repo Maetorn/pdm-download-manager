@@ -53,11 +53,9 @@ internal static partial class Program
         }
         if (args.FirstOrDefault(a => a.StartsWith("--soak=", StringComparison.Ordinal)) is { } soak)
         {
-            await RunAsync("Three downloads at a time for a long while → no growing memory, threads or handles", () =>
-            {
-                var numbers = soak["--soak=".Length..].Split('@').Select(int.Parse).ToArray();
-                return TestSoak(numbers[0], numbers.Length > 1 ? numbers[1] : 50_000);
-            });
+            var numbers = soak["--soak=".Length..].Split('@').Select(int.Parse).ToArray();
+            await TestSoak(numbers[0], numbers.Length > 1 ? numbers[1] : 50_000); // not through RunAsync: that gives a test three minutes
+            Console.WriteLine("PASS  no growing memory, threads or handles");
             return Finish(sw);
         }
         // ---- unit ----
