@@ -1,6 +1,7 @@
 // PDM extension background (service worker in Opera/Chrome/Edge, event page in Firefox).
 // Talks to PDM only through native messaging ("com.pdm.host"); there is no network port.
-// Rule: a download is cancelled in the browser only AFTER PDM confirmed it took it over.
+// Rule: a download is cancelled in the browser only AFTER PDM confirmed it took it over, and PDM begins only after it
+// heard that the browser's own download has stopped. So a file is neither lost nor loaded twice.
 'use strict';
 
 const HOST = 'com.pdm.host';
@@ -82,7 +83,8 @@ async function reloadIfUpdated(resp) {
         return;
       }
     }
-    setTimeout(() => chrome.runtime.reload(), 2000); // let the current hand-over finish first
+    const reload = () => { if (handingOver > 0) setTimeout(reload, 500); else chrome.runtime.reload(); }; // not in the middle of one
+    setTimeout(reload, 2000);
   } catch { /* never break a download over this */ }
 }
 
@@ -185,6 +187,67 @@ async function shouldCapture(item, settings) {
   return true;
 }
 
+let handingOver = 0;
+
+// Gives a download of the browser to PDM. True: it is PDM's and the browser's own has stopped. False: the browser keeps it.
+// Both messages go through one helper process, which passes them on one after the other.
+async function handOver(downloadId, entry) {
+  handingOver++;
+  let port = null;
+  try {
+    const client = IS_FIREFOX ? null : await relay.client().catch(() => null);
+    const id = crypto.randomUUID();
+    port = chrome.runtime.connectNative(HOST);
+    let answered = null;
+    let gone = false;
+    port.onMessage.addListener((m) => { if (answered) answered(m); });
+    port.onDisconnect.addListener(() => { void chrome.runtime.lastError; gone = true; if (answered) answered(null); });
+    // The answer; null when the helper has gone, undefined when it takes too long.
+    const ask = (msg, timeoutMs) => new Promise((resolve) => {
+      if (gone) { resolve(null); return; }
+      const timer = setTimeout(() => answered(undefined), timeoutMs);
+      answered = (m) => { clearTimeout(timer); answered = null; resolve(m); };
+      port.postMessage(msg);
+    });
+
+    const msg = { type: 'download', items: [entry], interactive: false, source: 'capture', userAgent: navigator.userAgent, confirm: id };
+    const resp = await ask(client ? { ...msg, client } : msg, 40000);
+    if (resp === undefined) {
+      // PDM may still say yes: it hears that this is too late. (Closing the port at once would keep that from it.)
+      const late = port;
+      port = null;
+      late.postMessage({ type: 'handedOver', id, taken: false });
+      setTimeout(() => late.disconnect(), 15000);
+      return false;
+    }
+    if (client) relay.answered(resp).catch(() => {});
+    reloadIfUpdated(resp);
+    if (!resp || resp.ok !== true) return false;
+    const taken = await Promise.race([stopDownload(downloadId), new Promise((r) => { setTimeout(() => r(null), 10000); })]);
+    if (taken === null) return false; // the browser does not answer: PDM is not told anything and leaves the download paused
+    if (resp.confirm === true) await ask({ type: 'handedOver', id, taken }, 10000); // an older PDM does not ask for it
+    return taken;
+  } finally {
+    handingOver--;
+    if (port) port.disconnect();
+  }
+}
+
+// Stops the browser's own download. False: it could not be stopped, for example because it has just finished.
+async function stopDownload(id) {
+  try { await chrome.downloads.cancel(id); } catch { /* finished already: seen below */ }
+  for (let i = 0; i < 20; i++) {
+    const [now] = await chrome.downloads.search({ id });
+    if (now && now.state === 'complete') return false;
+    if (!now || now.state !== 'in_progress') {
+      try { await chrome.downloads.erase({ id }); } catch { /* ignore */ }
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return false;
+}
+
 async function handleDetermining(item, suggest) {
   let settled = false;
   const keepInBrowser = () => {
@@ -211,14 +274,8 @@ async function handleDetermining(item, suggest) {
       storeId: item.cookieStoreId, // Firefox: the container the download came from
       incognito: item.incognito,
     }, settings);
-    const resp = await sendDownloads([entry], false, 'capture', item.incognito);
-    if (resp && resp.ok === true) {
-      settled = true;
-      try { await chrome.downloads.cancel(item.id); } catch { /* finished already */ }
-      try { await chrome.downloads.erase({ id: item.id }); } catch { /* ignore */ }
-      return;
-    }
-    keepInBrowser();
+    if (await handOver(item.id, entry)) settled = true;
+    else keepInBrowser();
   } catch {
     keepInBrowser();
   }
@@ -248,12 +305,7 @@ async function handleCreated(item) {
       storeId: item.cookieStoreId, // Firefox: the container the download came from
       incognito: item.incognito,
     }, settings);
-    const resp = await sendDownloads([entry], false, 'capture', item.incognito);
-    if (resp && resp.ok === true) {
-      paused = false;
-      try { await chrome.downloads.cancel(item.id); } catch { /* finished already */ }
-      try { await chrome.downloads.erase({ id: item.id }); } catch { /* ignore */ }
-    }
+    if (await handOver(item.id, entry)) paused = false;
   } catch { /* keep it in the browser */ } finally {
     if (paused) { try { await chrome.downloads.resume(item.id); } catch { /* ignore */ } }
   }

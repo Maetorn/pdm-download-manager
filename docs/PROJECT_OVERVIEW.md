@@ -151,8 +151,8 @@ extension/firefox/manifest.json Firefox manifest (event page, add-on ID); other 
 
 tests/PDM.Tests/                Console test runner
   Program.cs                    The tests of engine, manager, video, bridge, security; RelayTests.cs: browser route
-  BrowserTests.cs               13 tests of the extension in a real browser (RealBrowser.cs starts and controls it)
-  AppTests.cs                   21 tests of the finished PDM.exe with a real browser (build servers only)
+  BrowserTests.cs               14 tests of the extension in a real browser (RealBrowser.cs starts and controls it)
+  AppTests.cs                   22 tests of the finished PDM.exe with a real browser (build servers only)
   ListTests.cs                  What the list must never do: lose progress, mix up files, start too much, report too early
   TestServer.cs                 Local HTTP server that plays the internet
   FakeBrowser.cs, FakeYtDlp.cs  Stand-ins for the extension and for yt-dlp
@@ -346,6 +346,9 @@ the browser that has it open often can. PDM has no VPN of its own; it lets the b
 - **Which browser:** the extension makes a random id once per browser profile (`opera-<uuid>`) and sends it with every job,
   except from private windows. A job uses the browser it came from, because links are often valid only for the address that
   asked for them. A job added by hand uses the browser that connected last.
+- **Hand-over:** PDM answers "ok" when the download is in its list on the disk, not running. The extension cancels the
+  browser's own download, checks that it has stopped and sends `handedOver` (`HandOvers.cs`); then PDM begins. "No": PDM
+  drops it. No word within 15 s: it stays in the list, paused.
 - **Connection:** PDM cannot call the browser. Its answer to a hand-over (or to the popup's ping) says that it needs the
   browser; then `relay.js` opens a native messaging port, the host passes bytes on in both directions, and `RelayHub`
   serves the connection. After 20 s without use PDM says goodbye, the port closes and the extension can sleep. When PDM
@@ -497,7 +500,7 @@ PDM can only ask over a connection the extension opened itself, to the host it i
 
 - **Local build:** `powershell -ExecutionPolicy Bypass -File build.ps1`. The output goes to `dist\` (see
   BUILD.md).
-- **Tests:** `tests/PDM.Tests`, a console runner, 119 tests (`--part=1/4` runs every fourth one, `--only=text`
+- **Tests:** `tests/PDM.Tests`, a console runner, 120 tests (`--part=1/4` runs every fourth one, `--only=text`
   those with the text in their name). They cover:
   - file names, bridge validation, Firefox manifests, languages;
   - yt-dlp arguments and format choice, cookies, updater parsing;
@@ -511,9 +514,9 @@ PDM can only ask over a connection the extension opened itself, to the host it i
   - downloads through the browser with a stand-in for the extension: when it takes over, waiting, coming back, flow control,
     cookies and redirects, yt-dlp's proxy.
   - On Linux 3 Windows-only tests fail and 9 are skipped; everything else runs.
-- **Tests with a real browser** (`--browser=<path of the browser>`): 13 tests of the extension in it, with PDM's engine at the
+- **Tests with a real browser** (`--browser=<path of the browser>`): 14 tests of the extension in it, with PDM's engine at the
   other end. They run with Edge on every change of a work branch (`browser.yml`) and on Linux with any Chromium. With `--app=<PDM-Setup.exe>`
-  19 more operate the finished program from outside, through Windows' interface for screen readers: setup, hand-over, window,
+  20 more operate the finished program from outside, through Windows' interface for screen readers: setup, hand-over, window,
   download through the browser, cancelling twice, a list that cannot be written, 500 links at once, 8 GB at full speed, a
   taskbar that does not answer, the icon near the clock with its menu, starting and closing PDM, setup or Windows ending it while
   it asks a question, setup again, uninstall with and without the settings. With `--published=<PDM-Setup.exe>` 2 more take the newest release to this version,

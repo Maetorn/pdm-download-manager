@@ -50,25 +50,25 @@ internal sealed class AddDownloadWindow : PdmWindow
 
     /// <summary>Single download (URL may be empty).</summary>
     /// <param name="pending">Items already saved for this request (browser hand-over); replaced on Download, removed on Cancel.</param>
-    /// <param name="saved">Whether they really are on the disk; "Download" waits for it. False: the browser goes on with them, not PDM.</param>
-    public AddDownloadWindow(PdmApp app, AddRequest request, IReadOnlyList<DownloadItem>? pending = null, Task<bool>? saved = null) : this(app, request, null, pending, saved) { }
+    /// <param name="taken">Whose they are; "Download" waits for it. False: the browser goes on with them, not PDM. Null: nobody knows.</param>
+    public AddDownloadWindow(PdmApp app, AddRequest request, IReadOnlyList<DownloadItem>? pending = null, Task<bool?>? taken = null) : this(app, request, null, pending, taken) { }
 
     /// <summary>Batch: several links at once.</summary>
-    public AddDownloadWindow(PdmApp app, List<AddRequest> batch, IReadOnlyList<DownloadItem>? pending = null, Task<bool>? saved = null)
-        : this(app, batch.FirstOrDefault() ?? new AddRequest(), batch, pending, saved) { }
+    public AddDownloadWindow(PdmApp app, List<AddRequest> batch, IReadOnlyList<DownloadItem>? pending = null, Task<bool?>? taken = null)
+        : this(app, batch.FirstOrDefault() ?? new AddRequest(), batch, pending, taken) { }
 
     private readonly IReadOnlyList<DownloadItem> _pending;
-    private readonly Task<bool>? _saved;
+    private readonly Task<bool?>? _taken;
     private bool _submitted;
     private readonly WindowBrowser _browser;
     private readonly CheckBox? _through;
     /// <summary>The address that was looked up through the browser: it is the one to fetch it, too.</summary>
     private string? _byBrowser;
 
-    private AddDownloadWindow(PdmApp app, AddRequest template, List<AddRequest>? batch, IReadOnlyList<DownloadItem>? pending, Task<bool>? saved)
+    private AddDownloadWindow(PdmApp app, AddRequest template, List<AddRequest>? batch, IReadOnlyList<DownloadItem>? pending, Task<bool?>? taken)
     {
         _app = app;
-        _saved = saved;
+        _taken = taken;
         _pending = pending ?? [];
         _template = template;
         _batch = batch is { Count: > 1 } ? batch : null;
@@ -480,18 +480,22 @@ internal sealed class AddDownloadWindow : PdmWindow
 
     private string SelectedQueue() => _queue.SelectedItem is ComboBoxItem { Tag: string id } ? id : QueueInfo.MainId;
 
-    /// <summary>Not before the browser's download is surely in the list: if that fails the browser goes on with it, and PDM would
-    /// load it a second time. (Usually known long before anyone can click.)</summary>
+    /// <summary>Not before the browser has let go of its own download: otherwise it goes on with it, and PDM would load it a second
+    /// time. When nobody knows whether it has, the download waits in the list. (Usually known long before anyone can click.)</summary>
     private async Task SubmitAsync(bool startNow)
     {
-        if (_saved is { } saved)
+        var unclear = false;
+        if (_taken is { } taken)
         {
             IsEnabled = false;
-            if (!await saved) return; // the window is being closed: GiveBack
+            var result = await taken;
+            if (result == false) return; // the window is being closed: GiveBack
             IsEnabled = true;
             if (!IsLoaded) return; // closed by the user meanwhile
+            unclear = result == null && startNow;
         }
-        Submit(startNow);
+        Submit(startNow && !unclear);
+        if (unclear && _submitted) _app.NoteUnclear(_pending[0].FileName);
     }
 
     private void Submit(bool startNow)

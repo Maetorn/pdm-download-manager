@@ -382,6 +382,7 @@ public static partial class Loc
         ["TrayExit"] = "Quitter",
         ["NotifyDone"] = "Téléchargement terminé",
         ["NotifyFailed"] = "Échec du téléchargement",
+        ["HandOverUnclear"] = "Le navigateur n'a pas confirmé avoir laissé « {0} » à PDM. Pour ne pas le télécharger deux fois, il reste en pause dans la liste.",
         ["ListNotSaved"] = "PDM ne peut pas enregistrer sa liste de téléchargements (disque plein ?). En attendant, les téléchargements restent dans le navigateur.",
         ["StillRunning"] = "PDM continue dans la zone de notification.",
         ["ClipboardFound"] = "Lien de téléchargement trouvé dans le presse-papiers — cliquez pour l'ajouter",
