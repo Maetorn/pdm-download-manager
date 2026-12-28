@@ -1,0 +1,33 @@
+main	WINDOW	PDM — İndirme Yöneticisi
+menu-list	WINDOW	(menu)
+menu-more	WINDOW	(menu)
+menu-speed	WINDOW	(menu)
+add	WINDOW	Yeni İndirme
+add-duplicate	WINDOW	PDM
+add-browser	WINDOW	Yeni İndirme
+add-batch	WINDOW	3 bağlantı
+settings-0	WINDOW	Ayarlar
+settings-1	WINDOW	Ayarlar
+settings-2	WINDOW	Ayarlar
+settings-2-end	WINDOW	Ayarlar
+settings-3	WINDOW	Ayarlar
+settings-4	WINDOW	Ayarlar
+settings-5	WINDOW	Ayarlar
+settings-6	WINDOW	Ayarlar
+settings-7	WINDOW	Ayarlar
+settings-8	WINDOW	Ayarlar
+login	WINDOW	Giriş ekle…
+scheduler	WINDOW	Kuyruklar ve Zamanlayıcı
+history	WINDOW	Geçmiş ve istatistikler
+video	WINDOW	Video İndir
+grabber	WINDOW	Site tarayıcı…
+grabber-browser	WINDOW	Site tarayıcı…
+details	WINDOW	İndirme Ayrıntıları — ubuntu-24.04-desktop-amd64.iso
+progress	WINDOW	39% ubuntu-24.04-desktop-amd64.iso
+progress-browser	WINDOW	56% live-concert-2025.flac
+details-waiting	WINDOW	İndirme Ayrıntıları — nature-documentary.mkv
+complete	WINDOW	İndirme tamamlandı
+convert	WINDOW	MP3'e dönüştür (ses)
+countdown	WINDOW	PDM
+extension-guide	WINDOW	Tarayıcı eklentisini kurma
+setup	WINDOW	PDM Kurulumu

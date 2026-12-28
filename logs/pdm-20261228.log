@@ -1,0 +1,70 @@
+﻿2026-12-28 07:57:12.065 [INFO] PDM 1.0.0 starting
+2026-12-28 07:57:12.523 [WARN] Native host is not embedded in this build
+2026-12-28 07:57:35.581 [INFO] Post-queue action cancelled: PDM got something to do during the countdown
+2026-12-28 07:57:37.627 [INFO] Post-queue action cancelled: PDM got something to do during the countdown
+2026-12-28 07:57:37.635 [INFO] Added Http https://download.example.org/dfaf3b90-bdb2-4e14-bd30-5ed5365a12fd/handed-over.zip
+2026-12-28 07:57:38.370 [INFO] Added Http https://download.example.org/7284086b-b868-4318-8eb5-ddeef4056180/handed-over.zip
+2026-12-28 07:57:38.723 [INFO] Added Http https://download.example.org/7284086b-b868-4318-8eb5-ddeef4056180/handed-over.zip
+2026-12-28 07:57:40.646 [INFO] PDM 1.0.0 starting
+2026-12-28 07:57:41.042 [WARN] Native host is not embedded in this build
+2026-12-28 07:58:03.899 [INFO] Post-queue action cancelled: PDM got something to do during the countdown
+2026-12-28 07:58:05.928 [INFO] Post-queue action cancelled: PDM got something to do during the countdown
+2026-12-28 07:58:05.936 [INFO] Added Http https://download.example.org/c354dc46-9eb4-4443-bbc8-a948ee35b981/handed-over.zip
+2026-12-28 07:58:06.612 [INFO] Added Http https://download.example.org/2a0e23c0-55f1-4284-a8ca-e86dda800bb1/handed-over.zip
+2026-12-28 07:58:06.974 [INFO] Added Http https://download.example.org/2a0e23c0-55f1-4284-a8ca-e86dda800bb1/handed-over.zip
+2026-12-28 07:58:08.857 [INFO] PDM 1.0.0 starting
+2026-12-28 07:58:09.255 [WARN] Native host is not embedded in this build
+2026-12-28 07:58:32.077 [INFO] Post-queue action cancelled: PDM got something to do during the countdown
+2026-12-28 07:58:34.098 [INFO] Post-queue action cancelled: PDM got something to do during the countdown
+2026-12-28 07:58:34.105 [INFO] Added Http https://download.example.org/80a08190-df41-4f9b-a47c-5a24f5cea6a3/handed-over.zip
+2026-12-28 07:58:34.781 [INFO] Added Http https://download.example.org/82a4c845-dbb7-404e-a0d9-9b61c640739a/handed-over.zip
+2026-12-28 07:58:35.159 [INFO] Added Http https://download.example.org/82a4c845-dbb7-404e-a0d9-9b61c640739a/handed-over.zip
+2026-12-28 07:58:37.005 [INFO] PDM 1.0.0 starting
+2026-12-28 07:58:37.391 [WARN] Native host is not embedded in this build
+2026-12-28 07:59:00.313 [INFO] Post-queue action cancelled: PDM got something to do during the countdown
+2026-12-28 07:59:02.341 [INFO] Post-queue action cancelled: PDM got something to do during the countdown
+2026-12-28 07:59:02.349 [INFO] Added Http https://download.example.org/de06591e-db0a-44f6-bcb9-4dca7960f4f1/handed-over.zip
+2026-12-28 07:59:03.018 [INFO] Added Http https://download.example.org/b99c95ca-9b92-4368-96a0-30c798f9bc8b/handed-over.zip
+2026-12-28 07:59:03.391 [INFO] Added Http https://download.example.org/b99c95ca-9b92-4368-96a0-30c798f9bc8b/handed-over.zip
+2026-12-28 07:59:05.273 [INFO] PDM 1.0.0 starting
+2026-12-28 07:59:05.670 [WARN] Native host is not embedded in this build
+2026-12-28 07:59:28.701 [INFO] Post-queue action cancelled: PDM got something to do during the countdown
+2026-12-28 07:59:30.722 [INFO] Post-queue action cancelled: PDM got something to do during the countdown
+2026-12-28 07:59:30.730 [INFO] Added Http https://download.example.org/840585b0-e2d6-42c9-90d7-e6601210c648/handed-over.zip
+2026-12-28 07:59:31.393 [INFO] Added Http https://download.example.org/077ad5f6-1de2-41b3-8d78-63eb592aa685/handed-over.zip
+2026-12-28 07:59:31.762 [INFO] Added Http https://download.example.org/077ad5f6-1de2-41b3-8d78-63eb592aa685/handed-over.zip
+2026-12-28 07:59:33.616 [INFO] PDM 1.0.0 starting
+2026-12-28 07:59:33.988 [WARN] Native host is not embedded in this build
+2026-12-28 07:59:56.825 [INFO] Post-queue action cancelled: PDM got something to do during the countdown
+2026-12-28 07:59:58.848 [INFO] Post-queue action cancelled: PDM got something to do during the countdown
+2026-12-28 07:59:58.855 [INFO] Added Http https://download.example.org/160c69b5-5c8f-41aa-b8f3-d55e4e09b7c3/handed-over.zip
+2026-12-28 07:59:59.517 [INFO] Added Http https://download.example.org/616e6d10-ed80-4ed1-9807-612aa5a7f5ec/handed-over.zip
+2026-12-28 07:59:59.896 [INFO] Added Http https://download.example.org/616e6d10-ed80-4ed1-9807-612aa5a7f5ec/handed-over.zip
+2026-12-28 08:00:01.772 [INFO] PDM 1.0.0 starting
+2026-12-28 08:00:02.143 [WARN] Native host is not embedded in this build
+2026-12-28 08:00:25.247 [INFO] Post-queue action cancelled: PDM got something to do during the countdown
+2026-12-28 08:00:27.277 [INFO] Post-queue action cancelled: PDM got something to do during the countdown
+2026-12-28 08:00:27.286 [INFO] Added Http https://download.example.org/3a41f4ac-0682-44c9-a13e-5a277b2ee30f/handed-over.zip
+2026-12-28 08:00:27.962 [INFO] Added Http https://download.example.org/808dabea-50b8-4e41-8eb5-b579c2269eb8/handed-over.zip
+2026-12-28 08:00:28.331 [INFO] Added Http https://download.example.org/808dabea-50b8-4e41-8eb5-b579c2269eb8/handed-over.zip
+2026-12-28 08:00:30.244 [INFO] PDM 1.0.0 starting
+2026-12-28 08:00:30.612 [WARN] Native host is not embedded in this build
+2026-12-28 08:00:53.613 [INFO] Post-queue action cancelled: PDM got something to do during the countdown
+2026-12-28 08:00:55.659 [INFO] Post-queue action cancelled: PDM got something to do during the countdown
+2026-12-28 08:00:55.667 [INFO] Added Http https://download.example.org/0ba986db-9065-4927-a663-b60bdb80c76d/handed-over.zip
+2026-12-28 08:00:56.336 [INFO] Added Http https://download.example.org/9dcf1c7e-076d-4300-9a66-20c35b1b4fda/handed-over.zip
+2026-12-28 08:00:56.702 [INFO] Added Http https://download.example.org/9dcf1c7e-076d-4300-9a66-20c35b1b4fda/handed-over.zip
+2026-12-28 08:00:58.578 [INFO] PDM 1.0.0 starting
+2026-12-28 08:00:58.948 [WARN] Native host is not embedded in this build
+2026-12-28 08:01:22.039 [INFO] Post-queue action cancelled: PDM got something to do during the countdown
+2026-12-28 08:01:24.059 [INFO] Post-queue action cancelled: PDM got something to do during the countdown
+2026-12-28 08:01:24.069 [INFO] Added Http https://download.example.org/4dffd492-f3ae-46e5-803d-98ca85a14b64/handed-over.zip
+2026-12-28 08:01:24.756 [INFO] Added Http https://download.example.org/44a45fe4-89da-415e-b73d-bad224b8473e/handed-over.zip
+2026-12-28 08:01:25.108 [INFO] Added Http https://download.example.org/44a45fe4-89da-415e-b73d-bad224b8473e/handed-over.zip
+2026-12-28 08:01:26.989 [INFO] PDM 1.0.0 starting
+2026-12-28 08:01:27.376 [WARN] Native host is not embedded in this build
+2026-12-28 08:01:50.431 [INFO] Post-queue action cancelled: PDM got something to do during the countdown
+2026-12-28 08:01:52.451 [INFO] Post-queue action cancelled: PDM got something to do during the countdown
+2026-12-28 08:01:52.458 [INFO] Added Http https://download.example.org/ba07905b-60ef-4133-9975-1fe58ea85da5/handed-over.zip
+2026-12-28 08:01:53.113 [INFO] Added Http https://download.example.org/0f7f5188-876c-453b-9d0b-26820cc36760/handed-over.zip
+2026-12-28 08:01:53.483 [INFO] Added Http https://download.example.org/0f7f5188-876c-453b-9d0b-26820cc36760/handed-over.zip
