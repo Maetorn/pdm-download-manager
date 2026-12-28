@@ -57,6 +57,7 @@ internal static partial class Program
             await RunAsync("PDM.exe: link cancelled twice → the browser downloads it itself the third time", TestAppCancelledTwice);
             await RunAsync("PDM.exe: idle in the tray", TestAppIdle);
             await RunAsync("PDM.exe: the list cannot be written → the browser downloads the file itself, nothing stays in PDM; works again → PDM takes it", Contained(TestAppListNotWritten));
+            await RunAsync("PDM.exe: the browser cannot stop its own download → only that one; it does not say → waits in the list, does not begin", Contained(TestAppUnconfirmed));
             await RunAsync("PDM.exe: 500 links at once with 10,000 records → never more at once than allowed, the window goes on answering", Contained(TestAppManyLinks));
             await RunAsync("PDM.exe: big files at full speed, one after another → memory stays, the window goes on answering, SHA-256", Contained(TestAppFullSpeed));
             await RunAsync("PDM.exe: the taskbar does not answer for a while → the window and the download go on", Contained(TestAppFrozenTaskbar));
@@ -537,7 +538,7 @@ internal static partial class Program
         // PDM set to start without asking, slowly.
         var usual = Store.LoadSettings();
         var settings = Store.LoadSettings();
-        (settings.ShowDialogForBrowserDownloads, settings.SpeedLimitKBps) = (false, 300);
+        (settings.ShowDialogForBrowserDownloads, settings.SpeedLimitKBps, settings.MaxConcurrentDownloads) = (false, 300, 1);
         await StopAppAsync();
         Store.SaveSettings(settings);
         StartApp("--tray");
@@ -551,12 +552,48 @@ internal static partial class Program
             Assert(await Until(() => { pdm.Refresh(); return pdm.MainWindowHandle == default; }, 10), "a window of PDM is still open: " + pdm.MainWindowTitle);
         await ClickAsync(page, "/file/2000000/straight.zip"); // now it can be written: begins without a question
         Eq(TestServer.ExpectedSha(2_000_000), Sha((await DownloadedAsync($"{_srv.BaseLocalhost}/file/2000000/straight.zip")).FullPath), "sha256");
-        await NothingKeptAsync();
         await PressAsync(DoneWindow, "Close");
+        string[] two = ["first.zip", "second.zip"]; // one at a time is allowed
+        foreach (var name in two) await ClickAsync(page, "/file/1500000/" + name);
+        Assert(await Until(() => two.All(n => Store.LoadDownloads().Any(i => i.Url.EndsWith(n))), 20), "both in PDM's list");
+        await Task.Delay(1500);
+        Eq(1, Store.LoadDownloads().Count(i => two.Any(i.Url.EndsWith) && i.Status == DownloadStatus.Queued), "waits for its turn");
+        foreach (var name in two)
+        {
+            Eq(TestServer.ExpectedSha(1_500_000), Sha((await DownloadedAsync($"{_srv.BaseLocalhost}/file/1500000/{name}")).FullPath), name);
+            await PressAsync(DoneWindow, "Close");
+        }
+        await NothingKeptAsync();
         await StopAppAsync();
         Eq(0, Store.LoadDownloads().Count(i => i.Url.Contains("asked")), "in PDM's list");
         Eq(0, Directory.GetFiles(settings.DownloadFolder, "not asked*", SearchOption.AllDirectories).Length, "left in PDM's folder");
         Store.SaveSettings(usual);
+        StartApp("--tray");
+        await AnswersAsync();
+    }
+
+    private static async Task TestAppUnconfirmed()
+    {
+        var page = await _browser.OpenAsync($"{_srv.BaseLocalhost}/site/index.html");
+        await WithExtensionAsync(CannotStop, CanStop, async () =>
+        {
+            await ClickAsync(page, "/file/3000000/still%20in%20the%20browser.zip");
+            await KeptAsync("still in the browser.zip", 3_000_000);
+            Assert(await Until(() => FindWindowW(null, AskWindow) == default, 10), "PDM's window has closed");
+        });
+        await WithExtensionAsync(FallsSilent, Speaks, async () =>
+        {
+            await ClickAsync(page, "/file/3000000/silent.zip");
+            await PressAsync(AskWindow, "Download");
+            Assert(await Until(() => FindWindowW(null, AskWindow) == default, 30), "PDM's window has closed");
+        });
+        await Task.Delay(1000);
+        await StopAppAsync();
+        var list = Store.LoadDownloads();
+        Eq(0, list.Count(i => i.Url.Contains("still")), "the browser's file in PDM's list");
+        Eq(DownloadStatus.Paused, list.Single(i => i.Url.Contains("silent")).Status, "waits in the list");
+        Eq(0, list.Single(i => i.Url.Contains("silent")).DownloadedBytes, "loaded");
+        Store.SaveDownloads(list.Where(i => !i.Url.Contains("silent")).ToList());
         StartApp("--tray");
         await AnswersAsync();
     }

@@ -137,6 +137,7 @@ internal static partial class Program
         await RunAsync("List: Windows shuts down while the disk is busy → PDM is not in its way, the saved progress is what is on the disk", TestSaveOnBusyDisk);
         await RunAsync("List: PDM is ended while the disk is busy → it does not wait for ever, only progress that is on the disk is saved", TestExitOnBusyDisk);
         await RunAsync("Browser hand-over: it did not wait for the answer → PDM leaves the download to it", TestHandOverTooLate);
+        await RunAsync("Browser hand-over: PDM begins only when the browser has confirmed; no → the browser's; silence → nobody knows; older extension", TestHandOverConfirmed);
         await RunAsync("List: writing into the file fails → a disk error, not a network error: stops at once, goes on later, SHA-256", TestWritingFails);
         await RunAsync("Speed limit: 24 connections at 50 MB/s and 8 at 1 MB/s get it in useful portions, not in crumbs, and all of it", TestLimiterPortions);
         await RunAsync("Video: the disk fails → no second try with yt-dlp's own downloader", TestVideoDiskFails);
@@ -1139,6 +1140,56 @@ internal static partial class Program
         var (o, p, _) = await Download(job.Url.AbsoluteUri, 4, job);
         Assert(o.Completed, "completed: " + o);
         Eq(TestServer.ExpectedSha(size, 2), Sha(p), "new content, not a mix");
+    }
+
+    private static async Task TestHandOverConfirmed()
+    {
+        BridgeMessage Parse(string json) => BridgeProtocol.Parse(Wrap(ExtensionInfo.Origin, json), Allowed);
+        var id = Guid.NewGuid().ToString();
+        const string items = "\"items\":[{\"url\":\"https://a.example/1.zip\"}]";
+        Eq(id, ((DownloadMessage)Parse($"{{\"type\":\"download\",\"confirm\":\"{id}\",{items}}}")).Confirm, "id");
+        Eq(null, ((DownloadMessage)Parse($"{{\"type\":\"download\",{items}}}")).Confirm, "older extension");
+        Eq(null, ((DownloadMessage)Parse($"{{\"type\":\"download\",\"interactive\":true,\"confirm\":\"{id}\",{items}}}")).Confirm, "nothing to stop in the browser");
+        Eq(new HandedOverMessage(id, true), Parse($"{{\"type\":\"handedOver\",\"id\":\"{id}\",\"taken\":true}}"), "taken");
+        Eq(new HandedOverMessage(id, false), Parse($"{{\"type\":\"handedOver\",\"id\":\"{id}\",\"taken\":\"yes\"}}"), "only a real true counts");
+        try { Parse("{\"type\":\"handedOver\",\"id\":\"x\",\"taken\":true}"); throw new Exception("bad id accepted"); } catch (BridgeException) { }
+
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var handOvers = new HandOvers { Patience = TimeSpan.FromSeconds(1) };
+        // says: what the extension confirms, if anything. early: before PDM has even noticed that its answer got there.
+        async Task<(bool Settled, bool? How)> RunAsync(string? name, bool takes, bool? says, bool early = false)
+        {
+            using var client = new System.Net.Sockets.TcpClient();
+            var accept = listener.AcceptTcpClientAsync();
+            await client.ConnectAsync((System.Net.IPEndPoint)listener.LocalEndpoint);
+            using var server = await accept;
+            var (settled, how) = (false, (bool?)null);
+            var run = handOvers.RunAsync(server.GetStream(), name, () =>
+            {
+                if (early) Assert(handOvers.Confirm(name!, says!.Value), "early");
+                return Task.FromResult((BridgeProtocol.Ok(1, confirm: name != null), takes));
+            }, r => { (settled, how) = (true, r); return Task.CompletedTask; }, CancellationToken.None);
+            using var answer = JsonDocument.Parse((await PipeFraming.ReadAsync(client.GetStream(), CancellationToken.None))!);
+            Eq(name != null, answer.RootElement.TryGetProperty("confirm", out _), "PDM asks for it");
+            client.Close(); // the helper closes after the answer; the confirmation comes over a connection of its own
+            if (says is { } s && !early)
+            {
+                await Task.Delay(200);
+                Assert(!settled, "PDM waits for the confirmation");
+                Assert(!handOvers.Confirm(Guid.NewGuid().ToString(), true), "a stranger's");
+                Assert(handOvers.Confirm(name!, s), "somebody waits for it");
+            }
+            await run.WaitAsync(TimeSpan.FromSeconds(10));
+            if (name != null) Assert(!handOvers.Confirm(name, true), "over");
+            return (settled, how);
+        }
+        Eq((true, (bool?)true), await RunAsync(id, true, true), "let go");
+        Eq((true, (bool?)true), await RunAsync(id, true, true, early: true), "let go, at once");
+        Eq((true, (bool?)false), await RunAsync(id, true, false), "goes on itself");
+        Eq((true, (bool?)null), await RunAsync(id, true, null), "silence");
+        Eq((true, (bool?)true), await RunAsync(null, true, null), "older extension: the answer counts");
+        Eq((false, (bool?)null), await RunAsync(id, false, null), "PDM did not take it");
     }
 
     private static async Task TestHandOverTooLate()

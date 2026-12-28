@@ -382,6 +382,7 @@ public static partial class Loc
         ["TrayExit"] = "Beenden",
         ["NotifyDone"] = "Download abgeschlossen",
         ["NotifyFailed"] = "Download fehlgeschlagen",
+        ["HandOverUnclear"] = "Der Browser hat nicht bestätigt, dass er „{0}“ PDM überlässt. Damit die Datei nicht doppelt geladen wird, wartet sie pausiert in der Liste.",
         ["ListNotSaved"] = "PDM kann seine Downloadliste nicht speichern (Datenträger voll?). Bis das wieder klappt, bleiben Downloads im Browser.",
         ["StillRunning"] = "PDM läuft im Infobereich weiter.",
         ["ClipboardFound"] = "Download-Link in der Zwischenablage gefunden – zum Hinzufügen klicken",

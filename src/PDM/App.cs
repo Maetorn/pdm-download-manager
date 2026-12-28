@@ -136,6 +136,8 @@ internal sealed class PdmApp : Application
     public static bool IsValidOrigin(string? o) =>
         o != null && o.Length == 52 && o.StartsWith("chrome-extension://", StringComparison.Ordinal) && o.EndsWith('/') && o[19..51].All(c => c is >= 'a' and <= 'p');
 
+    private readonly HandOvers _handOvers = new();
+
     /// <summary>Runs on a pipe thread. Answers right away; UI work is posted to the dispatcher.</summary>
     private async Task<byte[]?> HandleBridgeAsync(byte[] request, Stream connection, CancellationToken ct)
     {
@@ -167,11 +169,13 @@ internal sealed class PdmApp : Application
             // The extension cancels the browser's own download when PDM says ok, so ok is only sent once PDM really
             // has it (in the list on the disk). Anything else answers an error and the browser keeps it.
             case DownloadMessage d:
-                Action<bool>? settle = null;
-                await PipeServer.HandOverAsync(connection,
-                    () => OnUiAsync(async () => (settle = await HandleDownloadsAsync(d)) != null, d.Items.Count, d.Items[0].BrowserId),
-                    async delivered => { if (settle != null) await Dispatcher.InvokeAsync(() => settle(delivered)); }, ct);
+                Action<bool?>? settle = null;
+                await _handOvers.RunAsync(connection, d.Confirm,
+                    async () => (await OnUiAsync(async () => (settle = await HandleDownloadsAsync(d)) != null, d.Items.Count, d.Items[0].BrowserId, d.Confirm != null), settle != null),
+                    async taken => await Dispatcher.InvokeAsync(() => settle!(taken)), ct);
                 return null;
+            case HandedOverMessage h:
+                return _handOvers.Confirm(h.Id, h.Taken) ? BridgeProtocol.Ok() : BridgeProtocol.Error("id");
             case VideoMessage v:
                 return await OnUiAsync(() =>
                 {
@@ -188,12 +192,12 @@ internal sealed class PdmApp : Application
 
     /// <summary>Runs <paramref name="act"/> on the UI thread and answers with ok if it succeeded, else with an error.
     /// <paramref name="client"/>: the browser that asks; the answer also says whether PDM needs a connection to it.</summary>
-    private async Task<byte[]> OnUiAsync(Func<Task<bool>> act, int accepted, string? client)
+    private async Task<byte[]> OnUiAsync(Func<Task<bool>> act, int accepted, string? client, bool confirm = false)
     {
         try
         {
             return await Dispatcher.InvokeAsync(async () =>
-                !_exiting && await act() ? BridgeProtocol.Ok(accepted, Manager.WantsBrowser(client)) : BridgeProtocol.Error("app")).Task.Unwrap();
+                !_exiting && await act() ? BridgeProtocol.Ok(accepted, Manager.WantsBrowser(client), confirm) : BridgeProtocol.Error("app")).Task.Unwrap();
         }
         catch (Exception ex)
         {
@@ -226,8 +230,8 @@ internal sealed class PdmApp : Application
         _cancelled.TryGetValue(LinkKey(url), out var c) && c.Cancels >= CancelsBeforeDeclining && DateTime.UtcNow - c.At < CancelMemory;
 
     /// <summary>When PDM has the download(s), in the list on the disk (and shown in its add window when asked): what is to be called
-    /// when it is known whether the browser has heard that. Null: PDM does not take them.</summary>
-    private async Task<Action<bool>?> HandleDownloadsAsync(DownloadMessage m)
+    /// when it is known whose they are (see <see cref="HandOvers"/>). Null: PDM does not take them.</summary>
+    private async Task<Action<bool?>?> HandleDownloadsAsync(DownloadMessage m)
     {
         var ask = m.Interactive || m.Items.Count > 1 || Settings.ShowDialogForBrowserDownloads;
         if (ask && !m.Interactive && LinkDeclined(m.Items[0].Url)) // "Download with PDM" always opens the window
@@ -237,7 +241,7 @@ internal sealed class PdmApp : Application
         }
         List<DownloadItem> items = [];
         AddDownloadWindow? window = null;
-        var ours = new TaskCompletionSource<bool>(); // what the window waits for before it downloads anything
+        var ours = new TaskCompletionSource<bool?>(); // what the window waits for before it downloads anything
         void LeaveToBrowser()
         {
             ours.TrySetResult(false);
@@ -258,23 +262,31 @@ internal sealed class PdmApp : Application
             else
             {
                 m.Items[0].Folder ??= Settings.DownloadFolder;
-                items = Manager.AddPending(m.Items); // begins when the browser has heard that PDM has it: until then it may go on itself
+                items = Manager.AddPending(m.Items); // begins when the browser has let go of it: until then it may go on itself
             }
             // Links the user has sent to PDM (interactive) are not downloads of the browser: it has nothing to cancel.
-            if (await Manager.SaveAtOnce() || m.Interactive || items.All(i => i.Status == DownloadStatus.Completed)) return delivered =>
+            if (await Manager.SaveAtOnce() || m.Interactive || items.All(i => i.Status == DownloadStatus.Completed)) return taken =>
             {
-                if (delivered || m.Interactive || items.All(i => i.Status == DownloadStatus.Completed))
+                if (taken == true || m.Interactive || items.All(i => i.Status == DownloadStatus.Completed))
                 {
                     ours.TrySetResult(true);
                     if (!ask && items[0].Status == DownloadStatus.Paused && Manager.Items.Contains(items[0]))
                     {
-                        Manager.StartNow(items[0]);
+                        Manager.Resume(items[0]); // when it is its turn: the limit of simultaneous downloads holds here, too
                         Manager.Save();
                         ShowProgress(items[0]);
                     }
                     return;
                 }
-                Log.Info("The browser did not wait for PDM's answer and downloads the file itself");
+                if (taken == null)
+                {
+                    // Neither loaded twice nor lost: it stays in the list and the user decides.
+                    Log.Warn("The browser did not say whether it has let go of the download: it stays in the list, paused");
+                    ours.TrySetResult(null);
+                    if (!ask) NoteUnclear(items[0].FileName);
+                    return;
+                }
+                Log.Info("The browser goes on with the download itself (it did not wait for PDM's answer, or its own was finished already)");
                 LeaveToBrowser();
             };
             Tray.Balloon("PDM", Loc.T("ListNotSaved"), System.Windows.Forms.ToolTipIcon.Warning);
@@ -286,6 +298,9 @@ internal sealed class PdmApp : Application
         LeaveToBrowser(); // it goes on with them, so PDM does not
         return null;
     }
+
+    /// <summary>Tells the user why a download waits although it was to begin.</summary>
+    public void NoteUnclear(string name) => Tray.Balloon("PDM", Loc.F("HandOverUnclear", name), System.Windows.Forms.ToolTipIcon.Warning);
 
     public void HandleArgs(string[] args, bool fromStart)
     {

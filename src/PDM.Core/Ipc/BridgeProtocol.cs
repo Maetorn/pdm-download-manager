@@ -23,7 +23,10 @@ public sealed record UpdateExtensionMessage(bool Firefox) : BridgeMessage;
 /// <summary>The connection this message came over is from now on for fetching through the browser (<see cref="RelaySession"/>).</summary>
 public sealed record RelayMessage(string Client) : BridgeMessage;
 public sealed record ArgsMessage(string[] Args) : BridgeMessage;
-public sealed record DownloadMessage(List<AddRequest> Items, bool Interactive, string Source) : BridgeMessage;
+/// <param name="Confirm">The extension will say with this name whether the browser's own download has stopped (<see cref="HandOvers"/>).</param>
+public sealed record DownloadMessage(List<AddRequest> Items, bool Interactive, string Source, string? Confirm = null) : BridgeMessage;
+/// <summary>After PDM's "ok" to a <see cref="DownloadMessage"/>. Taken: the browser's own download has stopped, it is PDM's.</summary>
+public sealed record HandedOverMessage(string Id, bool Taken) : BridgeMessage;
 /// <summary>Clicked: the file of the very video whose button was pressed.</summary>
 public sealed record MediaLink(string Url, string? Mime, long Size, string? Label, bool Clicked = false);
 /// <summary>PageUrl is the page (or embedded player frame) to give yt-dlp; Referrer is the top page when they differ.
@@ -114,8 +117,10 @@ public static class BridgeProtocol
                     });
                 }
                 if (list.Count == 0) throw new BridgeException("no-valid-items");
-                return new DownloadMessage(list, True(m, "interactive"), Str(m, "source", 32) ?? "capture");
+                return new DownloadMessage(list, True(m, "interactive"), Str(m, "source", 32) ?? "capture", True(m, "interactive") ? null : HandOverId(m, "confirm"));
             }
+            case "handedOver":
+                return new HandedOverMessage(HandOverId(m, "id") ?? throw new BridgeException("id"), True(m, "taken"));
             case "video":
             {
                 var page = Str(m, "pageUrl");
@@ -137,6 +142,8 @@ public static class BridgeProtocol
                 throw new BridgeException("type");
         }
     }
+
+    private static string? HandOverId(JsonElement m, string name) => Str(m, name, 36) is { Length: 36 } id && Guid.TryParseExact(id, "D", out _) ? id : null;
 
     private static string? Client(JsonElement m) => Str(m, "client", 64) is { } id && RelayHub.IsValidClient(id) ? id : null;
 
@@ -184,10 +191,12 @@ public static class BridgeProtocol
     public static string? ExtensionVersion { get; set; }
 
     /// <param name="relay">PDM may need this browser to fetch something: the extension should open the connection for it.</param>
-    public static byte[] Ok(int accepted = 0, bool relay = false)
+    /// <param name="confirm">PDM begins only after a <see cref="HandedOverMessage"/>.</param>
+    public static byte[] Ok(int accepted = 0, bool relay = false, bool confirm = false)
     {
         var d = new Dictionary<string, object> { ["ok"] = true, ["accepted"] = accepted, ["version"] = AppPaths.Version };
         if (relay) d["relay"] = true;
+        if (confirm) d["confirm"] = true;
         if (ExtensionVersion is { } ev) d["extVersion"] = ev;
         return JsonSerializer.SerializeToUtf8Bytes(d);
     }

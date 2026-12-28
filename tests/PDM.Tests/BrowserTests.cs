@@ -33,6 +33,9 @@ internal static partial class Program
         public DownloadManager Manager { get; }
         /// <summary>The user has just switched the way through the browser off.</summary>
         public volatile bool Refuses;
+        private readonly HandOvers _handOvers = new() { Patience = TimeSpan.FromSeconds(5) };
+        /// <summary>How the hand-overs ended.</summary>
+        public ConcurrentQueue<bool?> HandedOver { get; } = new();
         /// <summary>Everything the extension said, in order.</summary>
         public ConcurrentQueue<BridgeMessage> Heard { get; } = new();
         public string AllHeard => string.Join(", ", Heard.Select(m => m is DownloadMessage d ? "download " + string.Join(" ", d.Items.Select(i => i.Url)) : m.ToString()));
@@ -57,11 +60,25 @@ internal static partial class Program
                     await Manager.Browsers.ServeAsync(connection, r.Client, ct);
                     return null;
                 case DownloadMessage d:
-                    return BridgeProtocol.Ok(d.Items.Count, Ui(() =>
+                    List<DownloadItem> items = [];
+                    await _handOvers.RunAsync(connection, d.Confirm, () => Task.FromResult((Ui(() =>
                     {
-                        foreach (var item in d.Items) Manager.Add(item);
-                        return Manager.WantsBrowser(d.Items[0].BrowserId);
-                    }));
+                        items = Manager.AddPending(d.Items);
+                        return BridgeProtocol.Ok(d.Items.Count, Manager.WantsBrowser(d.Items[0].BrowserId), d.Confirm != null);
+                    }), true)), taken =>
+                    {
+                        HandedOver.Enqueue(taken);
+                        Ui(() =>
+                        {
+                            if (taken == true) foreach (var item in items) Manager.StartNow(item);
+                            else if (taken == false) Manager.Remove(items, deleteFiles: false);
+                            return 0;
+                        });
+                        return Task.CompletedTask;
+                    }, ct);
+                    return null;
+                case HandedOverMessage h:
+                    return _handOvers.Confirm(h.Id, h.Taken) ? BridgeProtocol.Ok() : BridgeProtocol.Error("id");
                 default:
                     return BridgeProtocol.Error("type");
             }
@@ -91,6 +108,7 @@ internal static partial class Program
 
         await RunAsync("Real browser: click on a file of a site only the browser reaches → PDM takes it over and downloads it through the browser", Relayed(TestBrowserHandOver));
         await RunAsync("Real browser: a site refuses PDM's address → through the browser; PDM gets it itself → the browser is let go", Relayed(TestBrowserOnlyWhenNeeded));
+        await RunAsync("Real browser: PDM begins when the browser says it has let go; it goes on itself → PDM does not; says nothing → waits in the list", Relayed(TestBrowserConfirms));
         await RunAsync("Real browser: sends exactly what PDM gives it and returns the answer unchanged (http)", Relayed(() => TestBrowserFetch("http://blocked.test")));
         await RunAsync("Real browser: the same with https", Relayed(() => TestBrowserFetch("https://blocked.test")));
         await RunAsync("Real browser: switches to https by itself where a site demands it → PDM follows", Relayed(TestBrowserUpgrade));
@@ -202,6 +220,60 @@ internal static partial class Program
         Eq("some name.zip", Path.GetFileName(item.FullPath), "name");
         Note("this browser calls itself " + item.BrowserId![..item.BrowserId!.IndexOf('-')]);
         await NothingKeptAsync();
+    }
+
+    /// <summary>Runs a script in the extension, which stays awake until <paramref name="act"/> is done.</summary>
+    private static async Task WithExtensionAsync(string change, string undo, Func<Task> act)
+    {
+        string? extension = null;
+        for (var i = 0; i < 40 && (extension = await _browser.BackgroundAsync()) == null; i++) await Task.Delay(250);
+        Assert(extension != null, "the extension's background script");
+        await _browser.RunAsync(extension!, change);
+        try { await act(); }
+        finally
+        {
+            await _browser.RunAsync(extension!, undo);
+            await _browser.DetachAsync(extension!);
+        }
+    }
+
+    // The browser's download goes on although the extension has cancelled it, as when it has just finished.
+    private const string CannotStop = "globalThis.realCancel = chrome.downloads.cancel; chrome.downloads.cancel = async () => {}; 1";
+    private const string CanStop = "chrome.downloads.cancel = globalThis.realCancel; 1";
+    // The extension gets PDM's yes and is never heard of again.
+    private const string FallsSilent = "globalThis.realStop = stopDownload; stopDownload = () => new Promise(() => {}); 1";
+    private const string Speaks = "stopDownload = globalThis.realStop; 1";
+
+    private static async Task TestBrowserConfirms()
+    {
+        var page = await _browser.OpenAsync($"{_srv.BaseLocalhost}/site/index.html");
+        string Url(string name) => $"{_srv.BaseLocalhost}/file/3000000/{name}";
+        async Task<bool?> HandOverAsync(string name)
+        {
+            _pdm.HandedOver.Clear();
+            await ClickAsync(page, "/file/3000000/" + name);
+            bool? how = null;
+            Assert(await Until(() => _pdm.HandedOver.TryDequeue(out how), 20), name + ": not settled; PDM heard: " + _pdm.AllHeard);
+            return how;
+        }
+
+        Eq((bool?)true, await HandOverAsync("confirmed.zip"), "the browser has let go");
+        var item = await _pdm.ItemAsync(Url("confirmed.zip"));
+        Assert(await Until(() => item.Status == DownloadStatus.Completed, 20), "completed: " + item.Status);
+        await NothingKeptAsync();
+
+        await WithExtensionAsync(CannotStop, CanStop, async () =>
+        {
+            Eq((bool?)false, await HandOverAsync("kept by the browser.zip".Replace(" ", "%20")), "the browser goes on");
+            await KeptAsync("kept by the browser.zip", 3_000_000);
+        });
+        Assert(!_pdm.Ui(() => _pdm.Manager.Items.Any(i => i.Url.Contains("kept"))), "PDM has it, too");
+
+        await WithExtensionAsync(FallsSilent, Speaks, async () => Eq(null, await HandOverAsync("silent.zip"), "nobody knows"));
+        var silent = await _pdm.ItemAsync(Url("silent.zip"));
+        await Task.Delay(500);
+        Eq(DownloadStatus.Paused, silent.Status, "stays in the list, not running");
+        _pdm.Ui(() => { _pdm.Manager.Remove([silent], deleteFiles: false); return 0; }); // PDM keeps the browser connected for what has not begun
     }
 
     private static async Task TestBrowserOnlyWhenNeeded()
